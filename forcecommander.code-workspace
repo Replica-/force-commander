@@ -1,0 +1,23 @@
+{
+	"folders": [
+		{ "name": "forcecommander (wrapper)", "path": "." },
+		{ "name": "game install (read-only reference)", "path": "E:/Games/ForceCommander" }
+	],
+	"settings": {
+		"files.exclude": {
+			"**/*.rpk": true,
+			"**/*.imu": true
+		},
+		"search.exclude": {
+			"E:/Games/ForceCommander/**": true
+		},
+		"files.encoding": "utf8",
+		"files.eol": "\r\n"
+	},
+	"extensions": {
+		"recommendations": [
+			"ms-vscode.cpptools",
+			"ms-vscode.cmake-tools"
+		]
+	}
+}

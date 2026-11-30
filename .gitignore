@@ -1,0 +1,25 @@
+# Build output
+/build/
+/out/
+/dist/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Never commit game data or third-party binaries
+/game/
+*.rpk
+*.imu
+*.sav
+*.sfe
+*.opt
+*.dll
+*.exe
+*.log
+
+# Local tooling
+.vs/
+.vscode/*.log
+.claude/settings.local.json

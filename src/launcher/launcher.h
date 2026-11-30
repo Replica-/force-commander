@@ -1,0 +1,51 @@
+// Shared declarations for FCLauncher.
+#pragma once
+
+#include <string>
+#include <vector>
+
+// Thrown by the launch steps; the message is shown to the user as is.
+struct LaunchError {
+    std::wstring message;
+};
+
+struct AppContext {
+    std::wstring launcherDir;   // folder FCLauncher.exe is in
+    std::wstring launcherIni;   // launcherDir\fclauncher.ini
+    std::wstring renderersDir;  // launcherDir\renderers
+};
+
+struct GamePaths {
+    std::wstring gameDir;  // install root
+    std::wstring resDir;   // gameDir\Resource
+    std::wstring gameExe;  // resDir\focom.exe
+    bool found = false;
+};
+
+struct LaunchOptions {
+    std::wstring rendererOverride;  // empty = [Renderer] Name from the ini
+    bool launch = true;             // false = prepare files only
+    bool wait = false;              // wait for the game to exit
+};
+
+void OpenLog(const std::wstring& path);
+void Log(const char* fmt, ...);
+std::string Narrow(const std::wstring& w, unsigned codePage = 65001 /* CP_UTF8 */);
+
+// Finds the launcher folder and writes a default fclauncher.ini if there is none.
+AppContext MakeContext();
+
+// Resolves a GamePath setting (empty = launcher folder, relative = from the launcher folder).
+GamePaths FindGame(const AppContext& ctx, const std::wstring& gamePathSetting);
+std::wstring GamePathSetting(const AppContext& ctx);
+
+// First-run setup of renderers\legacy, renderers\dgvoodoo and renderers\native.
+void EnsureRenderers(const AppContext& ctx, const GamePaths& game);
+std::vector<std::wstring> ListRenderers(const AppContext& ctx);
+
+// Rewrites Focom.ini, installs the renderer, applies settings and starts the game.
+// Returns the game's exit code with options.wait, else 0. Throws LaunchError.
+int PrepareAndLaunch(const AppContext& ctx, const LaunchOptions& options);
+
+// Shows the settings window. Returns the process exit code.
+int RunSettingsWindow(const AppContext& ctx, const std::wstring& rendererOverride);
