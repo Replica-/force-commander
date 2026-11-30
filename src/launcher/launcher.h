@@ -26,6 +26,15 @@ struct LaunchOptions {
     std::wstring rendererOverride;  // empty = [Renderer] Name from the ini
     bool launch = true;             // false = prepare files only
     bool wait = false;              // wait for the game to exit
+    // Headless: run on a hidden desktop, windowed, kept active without focus. Nothing
+    // appears on the user's screen. Implies wait.
+    bool headless = false;
+    int seconds = 0;                // > 0: close the game after this many seconds
+    std::wstring shotFrames;        // e.g. L"300,900": fcfix saves screenshots at these frames
+    std::wstring inputScript;       // e.g. L"8000:click,9000:key=27": scripted input for fcfix
+    std::wstring aspect;            // e.g. L"16:9" or L"off": widescreen aspect for this run
+    int screenSize = -1;            // >= 0: game resolution index (Settings\Screen\Size) for this run
+    long long affinity = -1;        // >= 0: CPU affinity mask for this run (0 = all cores)
 };
 
 void OpenLog(const std::wstring& path);
@@ -47,5 +56,7 @@ std::vector<std::wstring> ListRenderers(const AppContext& ctx);
 // Returns the game's exit code with options.wait, else 0. Throws LaunchError.
 int PrepareAndLaunch(const AppContext& ctx, const LaunchOptions& options);
 
-// Shows the settings window. Returns the process exit code.
-int RunSettingsWindow(const AppContext& ctx, const std::wstring& rendererOverride);
+// Shows the settings window. Returns the process exit code. With a screenshot path the
+// window is rendered off-screen to that .bmp file and closed (for testing).
+int RunSettingsWindow(const AppContext& ctx, const std::wstring& rendererOverride,
+                      const std::wstring& screenshotPath = L"");

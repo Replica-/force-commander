@@ -19,3 +19,9 @@ add_executable(FCLauncher WIN32
 target_compile_definitions(FCLauncher PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
 target_compile_options(FCLauncher PRIVATE /W4 /utf-8)
 target_link_libraries(FCLauncher PRIVATE shell32 comctl32 ole32 uuid)
+
+# fcfix.dll: loaded into focom.exe by the launcher.
+add_library(fcfix SHARED src/fcfix/fcfix.cpp)
+target_compile_definitions(fcfix PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_options(fcfix PRIVATE /W4 /utf-8)
+target_link_libraries(fcfix PRIVATE dxguid winmm ole32)

@@ -49,11 +49,17 @@ the launcher and fixes work.
 
 1. Launcher: portable paths, no-CD, affinity, renderer selection, ini file. **Done.**
    Still to add: a script to fetch the current dgVoodoo2 and ReShade into `renderers\`.
-2. fcfix.dll: CD check, path redirect, window fixes.
-3. Audio: the menu music repeats endlessly (user report). Reproduce it, log the AIL_* and
-   mciSendString calls through fcfix.dll, then fix how tracks loop and change.
+2. fcfix.dll: **loader, diagnostics, headless test mode, window management (borderless /
+   windowed, Alt+Enter) and pause-in-background done.** Still to do: a free OS mouse cursor
+   in windowed mode (the game captures the mouse through exclusive DirectInput).
+3. Audio: the menu music repeats endlessly (user report). **Root cause found and fixed**:
+   iMUSE streams into a 0.46 s looping DirectSound buffer whose feeder thread starved on
+   the single core; fcfix raises it to high priority, pauses it with the game, and logs
+   any remaining stalls. Needs confirming by ear.
 4. Settings window. **Done** (renderer, dgVoodoo graphics, CPU core, CD check, game folder).
-5. Widescreen / HUD research.
+5. Widescreen. **Done (hor+, centred or stretched HUD).** Possible later: render the 3D
+   world at the full wide resolution instead of stretching 640x480 (needs the game to
+   accept a wider back buffer), and anchor HUD panels to the screen edges.
 
 ## Build
 

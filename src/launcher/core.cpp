@@ -43,6 +43,25 @@ const char kDefaultIni[] =
     "; 1 = point the game's CD check at the game folder instead of D:\\\r\n"
     "NoCD=1\r\n"
     "\r\n"
+    "[Mod]\r\n"
+    "; 1 = load fcfix.dll (fixes and widescreen) into the game when it's next to the launcher\r\n"
+    "Load=1\r\n"
+    "\r\n"
+    "[Display]\r\n"
+    "; true = fcfix.dll owns the game window: borderless full screen or a normal window,\r\n"
+    "; Alt+Enter switches (the 'full screen' setting picks the start mode). dgVoodoo only.\r\n"
+    "ManageWindow=true\r\n"
+    "; true = freeze the game (and mute it) while its window isn't in front\r\n"
+    "PauseInBackground=true\r\n"
+    "\r\n"
+    "[Widescreen]\r\n"
+    "; off, auto (your screen's shape), 16:9, 16:10, 21:9, or a number such as 1.7778.\r\n"
+    "; Shows more of the battlefield at the sides. Needs fcfix.dll and a dgVoodoo renderer.\r\n"
+    "Aspect=off\r\n"
+    "; stretch = HUD and menus stretched across the screen (mouse clicks exactly right)\r\n"
+    "; center  = HUD and menus as a centred 4:3 panel (clicks on the world drift at the sides)\r\n"
+    "Hud=stretch\r\n"
+    "\r\n"
     "[Renderer]\r\n"
     "; A folder name under renderers\\:\r\n"
     ";   dgvoodoo = dgVoodoo2 from the install, without ReShade\r\n"
@@ -341,8 +360,14 @@ void InstallRenderer(const std::wstring& resDir, const std::wstring& renderersDi
     Log("Renderer '%s' installed (%d file(s))", Narrow(name).c_str(), (int)files.size());
 }
 
-// Applies [dgVoodoo.<Section>] key overrides to a text-format dgVoodoo.conf.
-void ApplyDgVoodooOverrides(const std::wstring& resDir, const std::wstring& launcherIni) {
+struct ConfOverride {
+    std::string section, key, value;
+};
+
+// Applies [dgVoodoo.<Section>] key overrides from fclauncher.ini, then `extra`, to a
+// text-format dgVoodoo.conf.
+void ApplyDgVoodooOverrides(const std::wstring& resDir, const std::wstring& launcherIni,
+                            const std::vector<ConfOverride>& extra = {}) {
     std::wstring conf = Join(resDir, L"dgVoodoo.conf");
     if (!Exists(conf)) return;
     std::string text;
@@ -355,37 +380,113 @@ void ApplyDgVoodooOverrides(const std::wstring& resDir, const std::wstring& laun
     std::vector<wchar_t> names(32768);
     GetPrivateProfileSectionNamesW(names.data(), (DWORD)names.size(), launcherIni.c_str());
 
-    std::string eol;
-    std::vector<std::string> lines = SplitLines(text, eol);
+    std::vector<ConfOverride> overrides;
     for (const auto& secName : MultiSz(names.data())) {
         if (Lower(secName).rfind(L"dgvoodoo.", 0) != 0) continue;
-        std::string confSec = Narrow(secName.substr(9));
         std::vector<wchar_t> body(32768);
         GetPrivateProfileSectionW(secName.c_str(), body.data(), (DWORD)body.size(), launcherIni.c_str());
         for (const auto& kv : MultiSz(body.data())) {
             size_t eq = kv.find(L'=');
             if (eq == std::wstring::npos || kv[0] == L';') continue;
-            std::string key = Trim(Narrow(kv.substr(0, eq)));
-            std::string val = Trim(Narrow(kv.substr(eq + 1)));
-            bool inSec = false, done = false;
-            for (auto& l : lines) {
-                std::string t = Trim(l);
-                if (!t.empty() && t[0] == '[') {
-                    inSec = IEquals(t, "[" + confSec + "]");
-                    continue;
-                }
-                if (!inSec || t.empty() || t[0] == ';') continue;
-                size_t e = l.find('=');
-                if (e == std::string::npos || !IEquals(Trim(l.substr(0, e)), key)) continue;
-                l = l.substr(0, e + 1) + " " + val;
-                done = true;
-                break;
-            }
-            if (done) Log("dgVoodoo.conf: [%s] %s = %s", confSec.c_str(), key.c_str(), val.c_str());
-            else Log("dgVoodoo.conf: [%s] %s not found, ignored", confSec.c_str(), key.c_str());
+            overrides.push_back({Narrow(secName.substr(9)), Trim(Narrow(kv.substr(0, eq))), Trim(Narrow(kv.substr(eq + 1)))});
         }
     }
+    overrides.insert(overrides.end(), extra.begin(), extra.end());
+
+    std::string eol;
+    std::vector<std::string> lines = SplitLines(text, eol);
+    for (const auto& o : overrides) {
+        bool inSec = false, done = false;
+        for (auto& l : lines) {
+            std::string t = Trim(l);
+            if (!t.empty() && t[0] == '[') {
+                inSec = IEquals(t, "[" + o.section + "]");
+                continue;
+            }
+            if (!inSec || t.empty() || t[0] == ';') continue;
+            size_t e = l.find('=');
+            if (e == std::string::npos || !IEquals(Trim(l.substr(0, e)), o.key)) continue;
+            l = l.substr(0, e + 1) + " " + o.value;
+            done = true;
+            break;
+        }
+        if (done) Log("dgVoodoo.conf: [%s] %s = %s", o.section.c_str(), o.key.c_str(), o.value.c_str());
+        else Log("dgVoodoo.conf: [%s] %s not found, ignored", o.section.c_str(), o.key.c_str());
+    }
     if (!WriteFileBytes(conf, JoinLines(lines, eol, EndsWithNewline(text)))) Fail(L"Could not write Resource\\dgVoodoo.conf.");
+}
+
+// The game's own settings. focom.exe has no manifest, so Windows redirects its HKLM
+// writes to the per-user VirtualStore; we read and write that copy directly.
+const wchar_t kScreenKey[] =
+    L"Software\\Classes\\VirtualStore\\MACHINE\\SOFTWARE\\WOW6432Node\\"
+    L"LucasArts Entertainment Company LLC\\Force Commander\\v1.0\\Settings\\Screen";
+
+// Sets game registry values for one run and puts the old values back afterwards.
+class ScreenSettingsOverride {
+public:
+    void Set(const wchar_t* name, DWORD value) {
+        HKEY k;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kScreenKey, 0, nullptr, 0, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY,
+                            nullptr, &k, nullptr) != ERROR_SUCCESS) {
+            Log("Could not open the game's Settings\\Screen key; %s not set", Narrow(name).c_str());
+            return;
+        }
+        Saved s{name, 0, false};
+        DWORD size = sizeof(s.value), type = 0;
+        s.existed = RegQueryValueExW(k, name, nullptr, &type, (BYTE*)&s.value, &size) == ERROR_SUCCESS && type == REG_DWORD;
+        RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE*)&value, sizeof(value));
+        RegCloseKey(k);
+        saved_.push_back(s);
+        Log("Game setting %s = %lu for this run", Narrow(name).c_str(), value);
+    }
+    ~ScreenSettingsOverride() {
+        HKEY k;
+        if (saved_.empty() ||
+            RegOpenKeyExW(HKEY_CURRENT_USER, kScreenKey, 0, KEY_WRITE | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS)
+            return;
+        for (auto it = saved_.rbegin(); it != saved_.rend(); ++it) {
+            if (it->existed) RegSetValueExW(k, it->name.c_str(), 0, REG_DWORD, (const BYTE*)&it->value, sizeof(DWORD));
+            else RegDeleteValueW(k, it->name.c_str());
+        }
+        RegCloseKey(k);
+        Log("Restored the game's screen settings");
+    }
+
+private:
+    struct Saved {
+        std::wstring name;
+        DWORD value;
+        bool existed;
+    };
+    std::vector<Saved> saved_;
+};
+
+// Loads `dll` into the (still suspended) game with a remote LoadLibraryW call.
+void InjectDll(HANDLE process, const std::wstring& dll) {
+    size_t bytes = (dll.size() + 1) * sizeof(wchar_t);
+    void* remote = VirtualAllocEx(process, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote) Fail(L"Could not load fcfix.dll into the game (VirtualAllocEx failed).");
+    if (!WriteProcessMemory(process, remote, dll.c_str(), bytes, nullptr)) {
+        VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        Fail(L"Could not load fcfix.dll into the game (WriteProcessMemory failed).");
+    }
+    // kernel32 is mapped at the same address in every 32-bit process of a session.
+    auto loadLibrary = reinterpret_cast<LPTHREAD_START_ROUTINE>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
+    HANDLE thread = CreateRemoteThread(process, nullptr, 0, loadLibrary, remote, 0, nullptr);
+    if (!thread) {
+        VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        Fail(L"Could not load fcfix.dll into the game (CreateRemoteThread error " + std::to_wstring(GetLastError()) + L").");
+    }
+    DWORD wait = WaitForSingleObject(thread, 15000);
+    DWORD module = 0;
+    GetExitCodeThread(thread, &module);
+    CloseHandle(thread);
+    if (wait == WAIT_OBJECT_0) VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+    if (wait != WAIT_OBJECT_0 || module == 0)
+        Fail(L"fcfix.dll did not load into the game. Set Load=0 under [Mod] in fclauncher.ini to start without it.");
+    Log("Loaded %s into the game", Narrow(dll).c_str());
 }
 
 std::wstring ExeDir() {
@@ -473,19 +574,81 @@ int PrepareAndLaunch(const AppContext& ctx, const LaunchOptions& options) {
                                 : options.rendererOverride;
     bool noCd = GetPrivateProfileIntW(L"Game", L"NoCD", 1, ctx.launcherIni.c_str()) != 0;
     DWORD_PTR affinity = (DWORD_PTR)wcstoul(IniGet(ctx.launcherIni, L"Game", L"AffinityMask", L"1").c_str(), nullptr, 0);
+    if (options.affinity >= 0) affinity = (DWORD_PTR)options.affinity;
 
     RewriteFocomIni(game.resDir, game.gameDir, noCd);
     EnsureRenderers(ctx, game);
     InstallRenderer(game.resDir, ctx.renderersDir, renderer);
-    ApplyDgVoodooOverrides(game.resDir, ctx.launcherIni);
+    // Widescreen works by letting dgVoodoo stretch the game's frame to the wide screen.
+    // `saved` is what the user's settings imply; `extra` adds per-run test overrides.
+    std::vector<ConfOverride> saved;
+    std::wstring savedAspect = IniGet(ctx.launcherIni, L"Widescreen", L"Aspect", L"off");
+    auto isWide = [](const std::wstring& a) { return !a.empty() && Lower(a) != L"off" && Lower(a) != L"4:3"; };
+    if (isWide(savedAspect)) saved.push_back({"General", "ScalingMode", "stretched"});
+    std::vector<ConfOverride> extra = saved;
+    std::wstring aspect = options.aspect.empty() ? savedAspect : options.aspect;
+    if (!options.aspect.empty()) {
+        extra.clear();
+        if (isWide(aspect)) extra.push_back({"General", "ScalingMode", "stretched"});
+    }
+    if (isWide(aspect)) Log("Widescreen %s: dgVoodoo scaling set to stretched", Narrow(aspect).c_str());
+
+    // Window management: with fcfix.dll and a dgVoodoo renderer, dgVoodoo always runs
+    // windowed and fcfix turns that window into borderless full screen or a normal window
+    // (Alt+Enter switches). The user's "full screen" setting becomes the start mode.
+    std::wstring fix = Join(ctx.launcherDir, L"fcfix.dll");
+    bool loadFix = GetPrivateProfileIntW(L"Mod", L"Load", 1, ctx.launcherIni.c_str()) && Exists(fix);
+    bool manageWindow = loadFix && Exists(Join(game.resDir, L"dgVoodoo.conf")) &&
+                        Lower(IniGet(ctx.launcherIni, L"Display", L"ManageWindow", L"true")) != L"false";
+    bool startFullscreen = Lower(IniGet(ctx.launcherIni, L"dgVoodoo.General", L"FullScreenMode", L"true")) != L"false";
+    if (manageWindow) {
+        for (auto* list : {&saved, &extra}) {
+            list->push_back({"General", "FullScreenMode", "false"});
+            list->push_back({"General", "KeepWindowAspectRatio", "false"});  // fcfix keeps the aspect itself
+            // Otherwise the game's own full-screen request wins over FullScreenMode and
+            // dgVoodoo switches the real display mode (e.g. to 1280x960).
+            list->push_back({"DirectX", "AppControlledScreenMode", "false"});
+        }
+        Log("Window managed by fcfix: start %s", options.headless ? "windowed (headless)" : startFullscreen ? "full screen" : "windowed");
+    }
+    // Headless runs must never switch the real display mode, so always windowed.
+    if (options.headless) extra.push_back({"General", "FullScreenMode", "false"});
+    ApplyDgVoodooOverrides(game.resDir, ctx.launcherIni, extra);
 
     if (!options.launch) {
         Log("--no-launch given, not starting the game");
         return 0;
     }
 
+    // Per-run game settings; the destructor puts the user's values back when we return.
+    ScreenSettingsOverride screen;
+    if (options.screenSize >= 0) screen.Set(L"Size", (DWORD)options.screenSize);
+    if (options.headless) screen.Set(L"WindowKeepActive", 1);  // keep rendering without focus
+
+    // fcfix.dll reads its per-run requests from the environment it inherits.
+    SetEnvironmentVariableW(L"FCFIX_SHOT_FRAMES", options.shotFrames.empty() ? nullptr : options.shotFrames.c_str());
+    SetEnvironmentVariableW(L"FCFIX_HEADLESS", options.headless ? L"1" : nullptr);
+    SetEnvironmentVariableW(L"FCFIX_INPUT", options.inputScript.empty() ? nullptr : options.inputScript.c_str());
+    SetEnvironmentVariableW(L"FCFIX_ASPECT", options.aspect.empty() ? nullptr : options.aspect.c_str());
+    SetEnvironmentVariableW(L"FCFIX_MANAGE_WINDOW", manageWindow ? L"1" : nullptr);
+    SetEnvironmentVariableW(L"FCFIX_START_MODE", (options.headless || !startFullscreen) ? L"windowed" : L"fullscreen");
+
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi = {};
+    HDESK desk = nullptr;
+    wchar_t deskName[] = L"FCLauncherHeadless";
+    if (options.headless) {
+        // A private desktop in the user's window station: windows on it are never shown.
+        desk = CreateDesktopW(deskName, nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+        if (!desk) Fail(L"Could not create the hidden desktop for headless mode (error " + std::to_wstring(GetLastError()) + L").");
+        si.lpDesktop = deskName;
+        Log("Headless: starting the game on hidden desktop '%s'", Narrow(deskName).c_str());
+    }
+    struct DeskCloser {
+        HDESK d;
+        ~DeskCloser() { if (d) CloseDesktop(d); }
+    } deskCloser{desk};
+
     std::wstring cmd = L"\"" + game.gameExe + L"\"";
     if (!CreateProcessW(game.gameExe.c_str(), &cmd[0], nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr,
                         game.resDir.c_str(), &si, &pi))
@@ -498,14 +661,30 @@ int PrepareAndLaunch(const AppContext& ctx, const LaunchOptions& options) {
         if (use && SetProcessAffinityMask(pi.hProcess, use)) Log("CPU affinity mask set to 0x%llx", (unsigned long long)use);
         else Log("Could not set affinity mask 0x%llx (system mask 0x%llx)", (unsigned long long)affinity, (unsigned long long)sysMask);
     }
+    if (loadFix) {
+        try {
+            InjectDll(pi.hProcess, fix);
+        } catch (...) {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            throw;
+        }
+    }
     ResumeThread(pi.hThread);
     Log("Started focom.exe (pid %lu)", pi.dwProcessId);
 
     DWORD exitCode = 0;
-    if (options.wait) {
-        WaitForSingleObject(pi.hProcess, INFINITE);
+    if (options.wait || options.headless || options.seconds > 0) {
+        DWORD limit = options.seconds > 0 ? (DWORD)options.seconds * 1000 : INFINITE;
+        if (WaitForSingleObject(pi.hProcess, limit) == WAIT_TIMEOUT) {
+            Log("Closing the game after %d seconds", options.seconds);
+            TerminateProcess(pi.hProcess, 0);
+            WaitForSingleObject(pi.hProcess, 10000);
+        }
         GetExitCodeProcess(pi.hProcess, &exitCode);
         Log("focom.exe exited with code %lu", exitCode);
+        if (options.headless) ApplyDgVoodooOverrides(game.resDir, ctx.launcherIni, saved);  // back to the user's settings
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);

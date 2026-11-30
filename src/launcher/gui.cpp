@@ -46,6 +46,15 @@ struct Choice {
 const wchar_t kKeep[] = L"Renderer's own setting";
 
 const Choice kChoices[] = {
+    {L"Widescreen", L"Aspect", L"Widescreen", false,
+     {{L"off", L"Off (original 4:3)"},
+      {L"auto", L"Auto (match my screen)"},
+      {L"16:9", L"16:9"},
+      {L"16:10", L"16:10"},
+      {L"21:9", L"21:9 (ultrawide)"}}},
+    {L"Widescreen", L"Hud", L"Widescreen HUD", false,
+     {{L"stretch", L"Stretched (accurate mouse)"},
+      {L"center", L"Centred 4:3 (mouse off at sides)"}}},
     {L"dgVoodoo.General", L"OutputAPI", L"Output API", false,
      {{L"", kKeep},
       {L"bestavailable", L"Best available"},
@@ -78,7 +87,7 @@ const Choice kChoices[] = {
       {L"4", L"Anisotropic 4x"},
       {L"8", L"Anisotropic 8x"},
       {L"16", L"Anisotropic 16x"}}},
-    {L"dgVoodoo.General", L"ScalingMode", L"Picture shape", false,
+    {L"dgVoodoo.General", L"ScalingMode", L"Picture shape (4:3)", false,
      {{L"", kKeep},
       {L"stretched_4_3", L"4:3, stretched to screen height"},
       {L"stretched_ar", L"Keep the game's aspect ratio"},
@@ -97,7 +106,8 @@ struct Toggle {
 };
 
 const Toggle kToggles[] = {
-    {L"dgVoodoo.General", L"FullScreenMode", L"Full screen", true},
+    {L"dgVoodoo.General", L"FullScreenMode", L"Start full screen (Alt+Enter)", true},
+    {L"Display", L"PauseInBackground", L"Pause in background", true},
     {L"dgVoodoo.DirectX", L"ForceVerticalSync", L"Force vsync", false},
     {L"dgVoodoo.DirectX", L"dgVoodooWatermark", L"dgVoodoo logo", false},
 };
@@ -195,7 +205,7 @@ void UpdateGraphicsEnabled() {
     bool on = !hasDir || GetFileAttributesW((dir + L"\\dgVoodoo.conf").c_str()) != INVALID_FILE_ATTRIBUTES;
     for (int i = 0; i < (int)std::size(kChoices); ++i) EnableWindow(Ctl(kIdFirstChoice + i), on);
     for (int i = 0; i < (int)std::size(kToggles); ++i) EnableWindow(Ctl(kIdFirstToggle + i), on);
-    SetWindowTextW(Ctl(kIdGroupGfx), on ? L"dgVoodoo2 graphics" : L"dgVoodoo2 graphics (not used by this renderer)");
+    SetWindowTextW(Ctl(kIdGroupGfx), on ? L"Graphics" : L"Graphics (not used by this renderer)");
 }
 
 void UpdateStatus() {
@@ -231,6 +241,7 @@ void LoadSettings() {
         int sel = -1;
         for (size_t j = 0; j < c.items.size(); ++j)
             if (LowerW(c.items[j].value) == LowerW(v)) sel = (int)j;
+        if (sel < 0 && v.empty()) sel = 0;  // key missing: lists without a "keep" entry start at their default
         if (sel >= 0) {
             SendMessageW(h, CB_SETCURSEL, sel, 0);
         } else if (c.editable) {
@@ -375,8 +386,9 @@ void CreateControls() {
     y += 40;
 
     int rows = (int)std::size(kChoices);
-    int groupH = 26 + rows * 32 + 34;
-    Make(WC_BUTTONW, L"dgVoodoo2 graphics", BS_GROUPBOX, 8, y, W - 16, groupH, kIdGroupGfx);
+    int toggleRows = ((int)std::size(kToggles) + 1) / 2;  // two checkboxes per row
+    int groupH = 26 + rows * 32 + toggleRows * 26 + 8;
+    Make(WC_BUTTONW, L"Graphics", BS_GROUPBOX, 8, y, W - 16, groupH, kIdGroupGfx);
     int gy = y + 24;
     for (int i = 0; i < rows; ++i) {
         const Choice& c = kChoices[i];
@@ -387,10 +399,10 @@ void CreateControls() {
         if (c.editable) SendMessageW(h, CB_SETCUEBANNER, 0, (LPARAM)L"or type a size, e.g. 1920x1440");
         gy += 32;
     }
-    int tx = 22;
     for (int i = 0; i < (int)std::size(kToggles); ++i) {
-        Make(WC_BUTTONW, kToggles[i].label, WS_TABSTOP | BS_AUTOCHECKBOX, tx, gy + 2, 140, 22, kIdFirstToggle + i);
-        tx += 145;
+        int col = i % 2, row = i / 2;
+        Make(WC_BUTTONW, kToggles[i].label, WS_TABSTOP | BS_AUTOCHECKBOX, 22 + col * 215, gy + 2 + row * 26, 210, 22,
+             kIdFirstToggle + i);
     }
     y += groupH + 10;
 
@@ -447,7 +459,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
-int RunSettingsWindow(const AppContext& ctx, const std::wstring& rendererOverride) {
+int RunSettingsWindow(const AppContext& ctx, const std::wstring& rendererOverride, const std::wstring& screenshotPath) {
     State state;
     state.ctx = ctx;
     state.rendererOverride = rendererOverride;
@@ -483,6 +495,54 @@ int RunSettingsWindow(const AppContext& ctx, const std::wstring& rendererOverrid
     CreateControls();
     LoadSettings();
     UpdateStatus();
+
+    if (!screenshotPath.empty()) {
+        // Testing: render the window off-screen without activating it, save it, and quit.
+        RECT rc;
+        GetWindowRect(state.wnd, &rc);
+        int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        // Far outside the virtual desktop (not -32000, which Windows treats as minimised).
+        SetWindowPos(state.wnd, nullptr, GetSystemMetrics(SM_XVIRTUALSCREEN) - w - 4000, 0, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(state.wnd, SW_SHOWNOACTIVATE);
+        UpdateWindow(state.wnd);
+        HDC screen = GetDC(nullptr);
+        HDC mem = CreateCompatibleDC(screen);
+        BITMAPINFO bi = {};
+        bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 24, BI_RGB};
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        // Let the controls paint first, then capture through WM_PRINT.
+        MSG pm;
+        for (int i = 0; i < 20; ++i) {
+            while (PeekMessageW(&pm, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&pm);
+            Sleep(10);
+        }
+        PrintWindow(state.wnd, mem, 0);
+        GdiFlush();
+        DWORD row = ((DWORD)w * 3 + 3) & ~3u;
+        BITMAPFILEHEADER fh = {0x4D42};
+        bi.bmiHeader.biHeight = h;  // bottom-up on disk
+        fh.bfOffBits = sizeof(fh) + sizeof(BITMAPINFOHEADER);
+        fh.bfSize = fh.bfOffBits + row * h;
+        if (FILE* f = _wfopen(screenshotPath.c_str(), L"wb")) {
+            fwrite(&fh, sizeof(fh), 1, f);
+            fwrite(&bi.bmiHeader, sizeof(BITMAPINFOHEADER), 1, f);
+            for (int y = h - 1; y >= 0; --y) fwrite(static_cast<BYTE*>(bits) + y * row, 1, row, f);
+            fclose(f);
+        }
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        DestroyWindow(state.wnd);
+        DeleteObject(state.font);
+        CoUninitialize();
+        g = nullptr;
+        return 0;
+    }
+
     ShowWindow(state.wnd, SW_SHOWNORMAL);
     SetFocus(Ctl(IDOK));
 

@@ -29,7 +29,58 @@ Facts found so far (2026-11-30):
 - The game reads `Focom.ini` from its own folder. `Force.exe` just ShellExecutes
   `.\resource\focom.exe`. The installed `focom.exe` (dated 2020) runs fine with CheckCD
   pointing at a hard-drive folder, so the CD check is already lenient or patched.
-- **Music bug reported by the user**: the menu-screen music repeats endlessly.
+- **Music bug reported by the user**: the menu-screen music repeats endlessly. Root cause
+  found 2026-12-01: the game's Digital iMUSE engine creates its OWN DirectSound object
+  (CoCreateInstance CLSID_DirectSound, not via Miles) and streams music into a looping
+  buffer of only 40960 bytes = 0.46 s (22 kHz stereo). Its feeder thread runs at normal
+  priority on the single pinned core; when the main thread hogs the core (e.g. the
+  lost-mode spin) the feed stalls and DirectSound loops stale audio. Reproduced headless:
+  2.6 s stall without fix, none with fcfix raising the feeder to THREAD_PRIORITY_HIGHEST.
+  fcfix logs any "Music: feed stalled" in fcfix.log. Music files are MCMP-compressed iMUSE
+  (.IMU, opened with fopen); Miles only plays sound effects.
+
+## Engine facts (from fcfix.dll logs and Ghidra, 2026-12-01)
+
+- Renders everything through D3D7 `DrawIndexedPrimitiveVB` with untransformed XYZ vertices;
+  3D uses perspective projections, HUD/menus use orthographic ones (both via
+  `SetTransform`). Menus always run at 640x480.
+- Game settings live in the registry VirtualStore:
+  `HKCU\Software\Classes\VirtualStore\MACHINE\SOFTWARE\WOW6432Node\LucasArts Entertainment Company LLC\Force Commander\v1.0\Settings\Screen`.
+  `Size` is the resolution choice (engine setting 110 = Size*2 + Allow32bpp); it is only
+  used once a mission starts, via the game scripts.
+- Projection builder `FUN_007714d0`, called from the stage-camera virtual method
+  `FUN_0074eb80` (vtable slots 0x7d8cd0, 0x7db4c8). Camera struct: +0x54 perspective,
+  +0x57 FOV is horizontal, +0x58 tan(FOV/2) (0.2 in missions). fcfix widens +0x58 for hor+.
+- The game only renders while `IDirectDraw7::TestCooperativeLevel` succeeds; dgVoodoo
+  fails it (DDERR_NOEXCLUSIVEMODE) when its window isn't in front. fcfix fakes success in
+  headless mode.
+- Input: DirectInput 5 mouse via `GetDeviceState` (exclusive, foreground); keyboard via
+  window messages.
+- When exclusive mode is "lost" the game spins on TestCooperativeLevel (~65k calls/s) on its
+  single pinned core: that was the "laggy PC, unresponsive window" report (2026-12-01).
+  Fix: dgVoodoo always windowed, fcfix owns the window and reports "not lost".
+- Camera copy operator `FUN_006757d0` (thiscall, copies 0x9c bytes incl. FOV): the game
+  copies its master camera into the stage cameras when the view changes. Culling setup
+  `FUN_00743220` reads the FOV right after (tanX = fov, tanY = fov * stage[+0xf8] * H/W) and
+  builds frustums via 0x784610 / 0x7826a0, before stage setup runs. fcfix inline-hooks the
+  copy (prologue 53 55 8B 6C 24 0C 8B D9) and scales stage +0xf8 by k for the vertical.
+- The game has ONE cursor position (640-wide coords) for HUD and 3D picking. With the HUD
+  squeezed (Hud=center) world clicks drift at the sides; Hud=stretch is consistent (verified
+  by hover tests on off-centre units). Hover boxes stay on the last hovered unit, so only the
+  first hover in a test is meaningful.
+- Find FOV readers/writers with `FCFIX_WATCH_FOV=1` (hardware watchpoint, logs code addresses).
+- Other test switches: `FCFIX_AUDIO_LOG=1` (Miles calls, file opens, DirectSound streaming
+  every 3 s), `FCFIX_TEST_NO_FAKE=1` (reproduce the lost-mode spin),
+  `FCFIX_NO_MUSIC_PRIORITY=1` (no feeder boost). Launcher `--affinity=<mask>` per run.
+- The game's clocks are timeGetTime, GetTickCount, QueryPerformanceCounter plus
+  timeSetEvent timers; fcfix holds all of them while paused in the background.
+- With the managed (bigger) window the main menu appears ~2 s later; the nav script in
+  tools/ was shifted by 3 s for that.
+
+## Testing
+
+Always test headless (`tools\headless-test.ps1`): hidden desktop, muted, closes itself.
+Never start the game visibly on the user's screen unless they ask.
 
 ## Working copy
 

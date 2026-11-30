@@ -26,6 +26,69 @@ Options: `--play` (no window), `--no-launch` (prepare files only, no window),
 `--renderer=<name>` (this run only), `--wait` (with `--play`, wait for the game to exit).
 Everything it does is written to `fclauncher.log`.
 
+### Widescreen
+
+Set **Widescreen** in the launcher window (or `[Widescreen] Aspect=` in `fclauncher.ini`)
+to `auto`, `16:9`, `16:10` or `21:9`. This is a true "hor+" widescreen: you see more of the
+battlefield at the sides, with correct proportions, mouse picking and culling. The HUD and
+menus are stretched across the screen (`Hud=stretch`, the default), which keeps mouse clicks
+exact everywhere. `Hud=center` shows them as a centred 4:3 panel instead, but the game has a
+single cursor position for HUD and world, so clicks on the world drift towards the sides and
+the cursor can't reach the outer strips.
+
+It needs `fcfix.dll` next to the launcher and a dgVoodoo renderer. The game still renders
+its own resolution (640x480 menus); dgVoodoo stretches the frame to the screen, and
+`fcfix.dll` widens the engine's camera to match. The launcher sets dgVoodoo's scaling to
+`stretched` automatically while widescreen is on.
+
+### Window, full screen and pausing
+
+With `fcfix.dll` and a dgVoodoo renderer, the game runs in a window that `fcfix` manages
+(`[Display] ManageWindow=true`):
+
+- **Alt+Enter** switches between borderless full screen and a normal Windows window.
+  The window can be moved, resized (it keeps the picture's shape), minimised and snapped;
+  maximising it goes to full screen. "Start full screen" picks the starting mode.
+- **Pause in background** (`[Display] PauseInBackground=true`): when you switch away, the
+  game freezes completely (its loop, clocks and timers stop and its sound is muted) and
+  carries on exactly where it was when you come back.
+- The game no longer stalls and hogs the CPU when it thinks it lost full-screen mode.
+
+While the game window is active it captures the mouse (as the original did); use
+Alt+Tab or the Windows key to get out.
+
+### Music
+
+The game's music engine (iMUSE) streams into a very small looping sound buffer (under half
+a second). If its thread is held up, the last fragment repeats over and over. `fcfix.dll`
+gives that thread high priority, stops the music cleanly while the game is paused, and
+writes `Music: feed stalled ...` to `fcfix.log` if it ever falls behind.
+
+### fcfix.dll
+
+`fcfix.dll` is loaded into the game by the launcher (`[Mod] Load=1`). It's built from
+[src/fcfix/fcfix.cpp](src/fcfix/fcfix.cpp) and only patches the exact `focom.exe` 1.1 build
+it knows (checked at startup). It logs to `fcfix.log` next to the launcher.
+
+### Headless testing
+
+Nothing appears on screen and the game is muted: it runs windowed on a hidden desktop.
+
+```
+tools\headless-test.ps1 -Seconds 50 -Shots t12000,t47000 -InputScript (Get-Content tools\nav-desert-training.txt) -Aspect 16:9
+```
+
+- `-Shots`: screenshots by frame number, or `t<ms>` after the game window appears
+  (saved as PNGs in `build\shots`; with `-Aspect` they are stretched as the screen would show them)
+- `-InputScript`: `<ms>:key=<vk>`, `<ms>:click`, `<ms>:move=<dx>/<dy>` steps.
+  [tools/nav-desert-training.txt](tools/nav-desert-training.txt) clicks from the main menu
+  into the first campaign mission (using the first player profile).
+- `tools\mission-test.ps1 -Extra '<steps>' -Shots t50000`: the same route with retries; it
+  checks the screenshot for the mission HUD. The route leaves the cursor near (180,146) in
+  game coordinates; one mouse unit is about 0.85 pixels.
+- The launcher equivalents are `--headless --seconds= --shots= --input= --aspect= --size=`.
+  `--ui-screenshot=<file.bmp>` renders the settings window off-screen to a file.
+
 ### Adding a renderer
 
 Make a folder under `renderers\` and drop the DLLs in, for example the x86 files from a
@@ -39,6 +102,8 @@ Renderer list.
 - [src/launcher/core.cpp](src/launcher/core.cpp): path rewriting, renderers, dgVoodoo settings, starting the game
 - [src/launcher/gui.cpp](src/launcher/gui.cpp): the settings window (plain Win32)
 - [src/launcher/main.cpp](src/launcher/main.cpp): command line
+- [src/fcfix/fcfix.cpp](src/fcfix/fcfix.cpp): the in-game DLL (widescreen, headless support, diagnostics)
+- [tools/](tools): headless test runner and screenshot helpers
 
 ## Build
 

@@ -9,6 +9,7 @@ cd /d "%~dp0"
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
 cmake --build build || exit /b 1
 if /i "%~1"=="install" (
+  tasklist /fi "imagename eq focom.exe" | find /i "focom.exe" >nul && (echo The game is running; close it before installing. & exit /b 1)
   if not exist game\Resource\focom.exe (echo game\ has no Force Commander copy, skipping install. & exit /b 0)
-  copy /y build\FCLauncher.exe game\ >nul && echo Installed to game\FCLauncher.exe
+  copy /y build\FCLauncher.exe game\ >nul && copy /y build\fcfix.dll game\ >nul && echo Installed FCLauncher.exe and fcfix.dll to game\
 )
