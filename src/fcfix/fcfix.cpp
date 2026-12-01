@@ -21,6 +21,7 @@
 #include <dinput.h>
 #include <dsound.h>
 #include <dxgi1_5.h>
+#include <wincodec.h>
 
 #include <intrin.h>
 #include <algorithm>
@@ -314,6 +315,7 @@ Lock_t oLock;
 BeginScene_t oBeginScene;
 
 volatile LONG g_flips, g_blts, g_bltFasts, g_locks, g_scenes;
+volatile LONG g_texLoads, g_texSwaps;  // texture Loads and replaced binds (see "Textures")
 DWORD g_lastReport;
 
 // Frame timing between Flips (the game presents once per frame).
@@ -363,6 +365,8 @@ void ReportActivity() {
             pos == D3DFVF_XYZRHW ? "XYZRHW(pre-transformed)" : pos == D3DFVF_XYZ ? "XYZ(D3D transforms)" : "other", v);
     }
     g_drawStats.clear();
+    LONG loads = InterlockedExchange(&g_texLoads, 0), swaps = InterlockedExchange(&g_texSwaps, 0);
+    if (loads || swaps) Log("    textures: %ld loads, %ld replaced binds", loads, swaps);
 }
 
 // ---- screenshots (headless testing): FCFIX_SHOT_FRAMES="300,900" ----------------------
@@ -486,7 +490,275 @@ HRESULT WINAPI hBeginScene(IDirect3DDevice7* d) {
     return hr;
 }
 
-void HookDeviceActivity(IDirect3DDevice7* dev) { HookVtable(dev, 5, hBeginScene, oBeginScene); }
+// ---------------------------------------------------------------------------------------
+// Textures: dump and replace.
+//
+// The game fills system-memory textures (Lock/Unlock) and copies them to the card with
+// IDirect3DDevice7::Load. At each Load fcfix hashes the source's top mip level and
+// remembers it for the card texture. SetTexture then swaps in a replacement made from
+// textures\<W>x<H>_<hash>.png when there is one (any size; mipmaps are built here).
+// With dumping on, each new texture is saved to textures\dump\ under that name.
+//   [Textures] Replace=true, Dump=false in fclauncher.ini; FCFIX_TEX_DUMP / FCFIX_TEX_REPLACE.
+
+bool g_texDump = false, g_texReplace = true;
+std::wstring g_texDir;                                         // ...\textures\ (with slash)
+std::map<IDirectDrawSurface7*, unsigned long long> g_texHash;  // card texture -> content hash
+std::map<unsigned long long, std::wstring> g_texFiles;         // hash -> replacement file
+std::map<unsigned long long, IDirectDrawSurface7*> g_texMade;  // hash -> replacement (nullptr = failed)
+std::set<unsigned long long> g_texDumped;
+IWICImagingFactory* g_wic;
+
+using Load_t = HRESULT(WINAPI*)(IDirect3DDevice7*, LPDIRECTDRAWSURFACE7, LPPOINT, LPDIRECTDRAWSURFACE7, LPRECT, DWORD);
+using SetTexture_t = HRESULT(WINAPI*)(IDirect3DDevice7*, DWORD, LPDIRECTDRAWSURFACE7);
+Load_t oLoad;
+SetTexture_t oSetTexture;
+
+bool Wic() {
+    if (!g_wic) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);  // the game has COM up already; harmless either way
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_wic));
+        if (!g_wic) Log("Textures: WIC unavailable, no PNG support");
+    }
+    return g_wic != nullptr;
+}
+
+bool SavePng(const std::wstring& path, UINT w, UINT h, const std::vector<DWORD>& bgra) {
+    if (!Wic()) return false;
+    IWICStream* stream = nullptr;
+    IWICBitmapEncoder* enc = nullptr;
+    IWICBitmapFrameEncode* frame = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(g_wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+        SUCCEEDED(g_wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
+        SUCCEEDED(enc->Initialize(stream, WICBitmapEncoderNoCache)) && SUCCEEDED(enc->CreateNewFrame(&frame, nullptr)) &&
+        SUCCEEDED(frame->Initialize(nullptr)) && SUCCEEDED(frame->SetSize(w, h))) {
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        ok = SUCCEEDED(frame->SetPixelFormat(&fmt)) && fmt == GUID_WICPixelFormat32bppBGRA &&
+             SUCCEEDED(frame->WritePixels(h, w * 4, w * h * 4, (BYTE*)bgra.data())) && SUCCEEDED(frame->Commit()) &&
+             SUCCEEDED(enc->Commit());
+    }
+    if (frame) frame->Release();
+    if (enc) enc->Release();
+    if (stream) stream->Release();
+    return ok;
+}
+
+bool LoadPng(const std::wstring& path, UINT& w, UINT& h, std::vector<DWORD>& bgra) {
+    if (!Wic()) return false;
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(g_wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+        SUCCEEDED(dec->GetFrame(0, &frame)) && SUCCEEDED(g_wic->CreateFormatConverter(&conv)) &&
+        SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
+        SUCCEEDED(conv->GetSize(&w, &h)) && w && h && w <= 8192 && h <= 8192) {
+        bgra.resize((size_t)w * h);
+        ok = SUCCEEDED(conv->CopyPixels(nullptr, w * 4, w * h * 4, (BYTE*)bgra.data()));
+    }
+    if (conv) conv->Release();
+    if (frame) frame->Release();
+    if (dec) dec->Release();
+    return ok;
+}
+
+// Reads a texture's top level as BGRA. Returns false for formats we don't handle.
+bool ReadTexture(IDirectDrawSurface7* s, UINT& w, UINT& h, std::vector<DWORD>& bgra, DDPIXELFORMAT& pf) {
+    DDSURFACEDESC2 sd = {sizeof(sd)};
+    if (FAILED(s->Lock(nullptr, &sd, DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_SURFACEMEMORYPTR, nullptr))) return false;
+    pf = sd.ddpfPixelFormat;
+    w = sd.dwWidth;
+    h = sd.dwHeight;
+    const DWORD bpp = pf.dwRGBBitCount;
+    bool ok = (pf.dwFlags & DDPF_RGB) && (bpp == 16 || bpp == 32);
+    if (ok) {
+        bool alpha = (pf.dwFlags & DDPF_ALPHAPIXELS) && pf.dwRGBAlphaBitMask;
+        bgra.resize((size_t)w * h);
+        for (UINT y = 0; y < h; ++y) {
+            const BYTE* row = static_cast<const BYTE*>(sd.lpSurface) + y * sd.lPitch;
+            for (UINT x = 0; x < w; ++x) {
+                DWORD px = bpp == 16 ? reinterpret_cast<const WORD*>(row)[x] : reinterpret_cast<const DWORD*>(row)[x];
+                BYTE a = alpha ? Channel(px, pf.dwRGBAlphaBitMask) : 255;
+                bgra[(size_t)y * w + x] = Channel(px, pf.dwBBitMask) | Channel(px, pf.dwGBitMask) << 8 |
+                                          Channel(px, pf.dwRBitMask) << 16 | (DWORD)a << 24;
+            }
+        }
+    }
+    s->Unlock(nullptr);
+    return ok;
+}
+
+unsigned long long HashPixels(const std::vector<DWORD>& px, UINT w, UINT h) {
+    unsigned long long hv = 1469598103934665603ull ^ ((unsigned long long)w << 32 | h);
+    for (DWORD v : px) {
+        hv ^= v;
+        hv *= 1099511628211ull;
+    }
+    return hv;
+}
+
+// Makes a managed 32-bit texture with a full mip chain from BGRA pixels.
+IDirectDrawSurface7* MakeTexture(IDirectDrawSurface7* like, UINT w, UINT h, const std::vector<DWORD>& top) {
+    IUnknown* unk = nullptr;
+    IDirectDraw7* dd = nullptr;
+    if (FAILED(like->GetDDInterface(reinterpret_cast<void**>(&unk))) || !unk) return nullptr;
+    unk->QueryInterface(IID_IDirectDraw7, reinterpret_cast<void**>(&dd));
+    unk->Release();
+    if (!dd) return nullptr;
+    DWORD levels = 1;
+    for (UINT a = w, b = h; a > 1 || b > 1; a = std::max(1u, a / 2), b = std::max(1u, b / 2)) ++levels;
+    DDSURFACEDESC2 sd = {sizeof(sd)};
+    sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_MIPMAPCOUNT;
+    sd.dwWidth = w;
+    sd.dwHeight = h;
+    sd.dwMipMapCount = levels;
+    sd.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_COMPLEX;
+    sd.ddsCaps.dwCaps2 = DDSCAPS2_TEXTUREMANAGE;
+    sd.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+    sd.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_ALPHAPIXELS;
+    sd.ddpfPixelFormat.dwRGBBitCount = 32;
+    sd.ddpfPixelFormat.dwRBitMask = 0x00FF0000;
+    sd.ddpfPixelFormat.dwGBitMask = 0x0000FF00;
+    sd.ddpfPixelFormat.dwBBitMask = 0x000000FF;
+    sd.ddpfPixelFormat.dwRGBAlphaBitMask = 0xFF000000;
+    IDirectDrawSurface7* tex = nullptr;
+    HRESULT hr = dd->CreateSurface(&sd, &tex, nullptr);
+    dd->Release();
+    if (FAILED(hr) || !tex) {
+        Log("Textures: CreateSurface %ux%u failed 0x%08lx", w, h, hr);
+        return nullptr;
+    }
+    std::vector<DWORD> level = top, next;
+    IDirectDrawSurface7* surf = tex;
+    surf->AddRef();
+    for (UINT lw = w, lh = h;;) {
+        DDSURFACEDESC2 ld = {sizeof(ld)};
+        if (SUCCEEDED(surf->Lock(nullptr, &ld, DDLOCK_WAIT | DDLOCK_WRITEONLY | DDLOCK_SURFACEMEMORYPTR, nullptr))) {
+            for (UINT y = 0; y < lh; ++y) memcpy(static_cast<BYTE*>(ld.lpSurface) + y * ld.lPitch, &level[(size_t)y * lw], lw * 4);
+            surf->Unlock(nullptr);
+        }
+        DDSCAPS2 caps = {DDSCAPS_TEXTURE | DDSCAPS_MIPMAP};
+        IDirectDrawSurface7* child = nullptr;
+        if (lw == 1 && lh == 1 || FAILED(surf->GetAttachedSurface(&caps, &child)) || !child) break;
+        surf->Release();
+        surf = child;
+        // Box filter, alpha-weighted so cut-out edges don't pick up the colour of transparent texels.
+        UINT nw = std::max(1u, lw / 2), nh = std::max(1u, lh / 2);
+        next.assign((size_t)nw * nh, 0);
+        for (UINT y = 0; y < nh; ++y)
+            for (UINT x = 0; x < nw; ++x) {
+                unsigned sum[4] = {}, aw = 0;
+                for (UINT dy = 0; dy < 2; ++dy)
+                    for (UINT dx = 0; dx < 2; ++dx) {
+                        DWORD p = level[(size_t)std::min(lh - 1, y * 2 + dy) * lw + std::min(lw - 1, x * 2 + dx)];
+                        unsigned a = p >> 24;
+                        for (int c = 0; c < 3; ++c) sum[c] += ((p >> (c * 8)) & 255) * (a + 1);
+                        sum[3] += a;
+                        aw += a + 1;
+                    }
+                DWORD out = (DWORD)((sum[3] + 2) / 4) << 24;
+                for (int c = 0; c < 3; ++c) out |= (DWORD)((sum[c] + aw / 2) / aw) << (c * 8);
+                next[(size_t)y * nw + x] = out;
+            }
+        level.swap(next);
+        lw = nw;
+        lh = nh;
+    }
+    surf->Release();
+    return tex;
+}
+
+void ScanTextureFolder() {
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((g_texDir + L"*.png").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        // <W>x<H>_<16 hex digits>[anything].png
+        const wchar_t* u = wcschr(fd.cFileName, L'_');
+        if (!u || wcslen(u + 1) < 16) continue;
+        wchar_t hex[17] = {};
+        wcsncpy(hex, u + 1, 16);
+        wchar_t* end = nullptr;
+        unsigned long long hv = _wcstoui64(hex, &end, 16);
+        if (end != hex + 16) continue;
+        g_texFiles[hv] = g_texDir + fd.cFileName;
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+}
+
+HRESULT WINAPI hLoad(IDirect3DDevice7* d, LPDIRECTDRAWSURFACE7 dst, LPPOINT pt, LPDIRECTDRAWSURFACE7 src, LPRECT r, DWORD flags) {
+    HRESULT hr = oLoad(d, dst, pt, src, r, flags);
+    InterlockedIncrement(&g_texLoads);
+    if (FAILED(hr) || !dst || !src || !(g_texDump || !g_texFiles.empty())) return hr;
+    if ((pt && (pt->x || pt->y)) || r) {
+        if (Budget("tex-partial", 10)) Log("Textures: partial Load (point %p rect %p) - not tracked", pt, r);
+        g_texHash.erase(dst);
+        return hr;
+    }
+    UINT w, h;
+    std::vector<DWORD> px;
+    DDPIXELFORMAT pf;
+    if (!ReadTexture(src, w, h, px, pf)) {
+        if (Budget("tex-format", 10)) Log("Textures: unsupported format flags=0x%lx bpp=%lu", pf.dwFlags, pf.dwRGBBitCount);
+        g_texHash.erase(dst);
+        return hr;
+    }
+    unsigned long long hv = HashPixels(px, w, h);
+    g_texHash[dst] = hv;
+    if (g_texDump && g_texDumped.insert(hv).second) {
+        char name[64];
+        sprintf(name, "%ux%u_%016llx", w, h, hv);
+        DDCOLORKEY ck;
+        bool keyed = SUCCEEDED(src->GetColorKey(DDCKEY_SRCBLT, &ck));
+        if (Budget("tex-fmt-log", 8))
+            Log("Textures: %s bpp=%lu r=%08lx g=%08lx b=%08lx a=%08lx colorkey=%d", name, pf.dwRGBBitCount, pf.dwRBitMask,
+                pf.dwGBitMask, pf.dwBBitMask, (pf.dwFlags & DDPF_ALPHAPIXELS) ? pf.dwRGBAlphaBitMask : 0, keyed);
+        std::wstring path = g_texDir + L"dump\\";
+        CreateDirectoryW(g_texDir.c_str(), nullptr);
+        CreateDirectoryW(path.c_str(), nullptr);
+        path += std::wstring(name, name + strlen(name)) + L".png";
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && !SavePng(path, w, h, px))
+            Log("Textures: could not save %s", name);
+    }
+    return hr;
+}
+
+HRESULT WINAPI hSetTexture(IDirect3DDevice7* d, DWORD stage, LPDIRECTDRAWSURFACE7 tex) {
+    if (tex && !g_texFiles.empty()) {
+        auto h = g_texHash.find(tex);
+        if (h != g_texHash.end()) {
+            auto made = g_texMade.find(h->second);
+            if (made == g_texMade.end()) {
+                IDirectDrawSurface7* rep = nullptr;
+                auto file = g_texFiles.find(h->second);
+                if (file != g_texFiles.end()) {
+                    UINT w, hh;
+                    std::vector<DWORD> px;
+                    if (LoadPng(file->second, w, hh, px)) rep = MakeTexture(tex, w, hh, px);
+                    Log("Textures: replacement %s %s", Narrow(file->second.substr(g_texDir.size())).c_str(), rep ? "loaded" : "FAILED");
+                }
+                made = g_texMade.emplace(h->second, rep).first;
+            }
+            if (made->second) {
+                InterlockedIncrement(&g_texSwaps);
+                return oSetTexture(d, stage, made->second);
+            }
+        }
+    }
+    return oSetTexture(d, stage, tex);
+}
+
+// A new surface may reuse the address of a released texture: forget what we knew.
+void ForgetTexture(IDirectDrawSurface7* s) { g_texHash.erase(s); }
+
+void HookDeviceActivity(IDirect3DDevice7* dev) {
+    HookVtable(dev, 5, hBeginScene, oBeginScene);
+    if (g_texDump || g_texReplace) {
+        HookVtable(dev, 43, hLoad, oLoad);
+        if (g_texReplace) HookVtable(dev, 35, hSetTexture, oSetTexture);
+        Log("Textures: dump %d, replace %d (%u replacement file(s))", g_texDump, g_texReplace, (unsigned)g_texFiles.size());
+    }
+}
 
 // "Do I still own the screen?" checks. The game asked for exclusive full screen; dgVoodoo
 // answers "lost" while its window isn't in front, and the game then spins on these calls
@@ -1108,7 +1380,7 @@ HRESULT WINAPI hSetCooperativeLevel(IDirectDraw7* dd, HWND wnd, DWORD flags) {
 
 HRESULT WINAPI hCreateSurface(IDirectDraw7* dd, LPDDSURFACEDESC2 sd, LPDIRECTDRAWSURFACE7* out, IUnknown* outer) {
     HRESULT hr = oCreateSurface(dd, sd, out, outer);
-    if (SUCCEEDED(hr) && out && *out) HookSurface(*out);
+    if (SUCCEEDED(hr) && out && *out) { ForgetTexture(*out); HookSurface(*out); }
     if (sd) {
         DWORD caps = sd->ddsCaps.dwCaps;
         bool interesting = (caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_3DDEVICE | DDSCAPS_ZBUFFER | DDSCAPS_BACKBUFFER)) != 0;
@@ -2216,6 +2488,24 @@ void Init(HMODULE self) {
         if (GetEnvironmentVariableA("FCFIX_HEADLESS", v, sizeof(v)) && v[0] == '1') g_vsync = false;
         if (GetEnvironmentVariableA("FCFIX_VSYNC", v, sizeof(v))) g_vsync = v[0] == '1';
         if (GetEnvironmentVariableA("FCFIX_LOW_LATENCY", v, sizeof(v))) g_lowLatency = v[0] == '1';
+    }
+
+    // Textures: [Textures] Replace / Dump, overridable by FCFIX_TEX_REPLACE / FCFIX_TEX_DUMP.
+    {
+        char v[16];
+        wchar_t ini[MAX_PATH];
+        swprintf(ini, MAX_PATH, L"%sfclauncher.ini", g_dir);
+        auto flagOn = [&](const char* key, const char* def) {
+            char s[16] = "";
+            GetPrivateProfileStringA("Textures", key, def, s, sizeof(s), Narrow(ini).c_str());
+            return _stricmp(s, "false") != 0 && strcmp(s, "0") != 0;
+        };
+        g_texReplace = flagOn("Replace", "true");
+        g_texDump = flagOn("Dump", "false");
+        if (GetEnvironmentVariableA("FCFIX_TEX_REPLACE", v, sizeof(v))) g_texReplace = v[0] == '1';
+        if (GetEnvironmentVariableA("FCFIX_TEX_DUMP", v, sizeof(v))) g_texDump = v[0] == '1';
+        g_texDir = std::wstring(g_dir) + L"textures\\";
+        if (g_texReplace) ScanTextureFolder();
     }
 
     char flag[8];

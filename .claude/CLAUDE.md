@@ -97,6 +97,12 @@ Facts found so far (2026-11-30):
   `FCFIX_NO_MUSIC_PRIORITY=1` (no feeder boost). Launcher `--affinity=<mask>` per run.
 - The game's clocks are timeGetTime, GetTickCount, QueryPerformanceCounter plus
   timeSetEvent timers; fcfix holds all of them while paused in the background.
+- Textures (2026-12-01): the game fills system-memory textures (caps 0x00401808, mostly
+  A8R8G8B8, some 1555; no colour keys) and copies them with `IDirect3DDevice7::Load` (vtable 43)
+  into ALLOCONLOAD card textures; it keeps Loading ~8/s in missions (texture cache). fcfix
+  hashes the Load source, dumps to `textures\dump\`, and swaps replacements in `SetTexture`
+  (vtable 35). Menus + Desert Training = 266 textures (156 are 64x64); 4x upscale = 100 MB
+  of PNGs, mission still 550-690 fps headless. Magenta texels in dumps are alpha 0.
 - With the managed (bigger) window the main menu appears ~2 s later; the nav script in
   tools/ was shifted by 3 s for that.
 

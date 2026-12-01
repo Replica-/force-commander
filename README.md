@@ -71,6 +71,21 @@ Alt+Tab or the Windows key to get out.
 
 Measure with `tools\bench.ps1` (headless, uncapped, nothing on screen).
 
+### Texture replacement
+
+`fcfix.dll` can swap the game's textures for your own (`[Textures]` in `fclauncher.ini`):
+
+1. Set `Dump=true` and play: every texture the game loads is saved once to
+   `textures\dump\<W>x<H>_<hash>.png` (W x H = original size, hash = its exact contents).
+2. Put edited or upscaled copies, with the same file name, in `textures\`. They can be any
+   size (texture coordinates are relative); alpha is kept and mipmaps are built on load.
+3. `Replace=true` (the default) uses them. Set `Dump=false` again for normal play.
+
+`tools\upscale-textures.ps1` upscales the whole dump 4x with Real-ESRGAN
+(`realesrgan-ncnn-vulkan`), tiling each texture 3x3 first so terrain still joins up.
+The hash covers the texture's pixels, so a replacement only applies to that exact texture;
+textures that only appear in later missions need dumping there first.
+
 ### Music
 
 The game's music engine (iMUSE) streams into a very small looping sound buffer (under half
