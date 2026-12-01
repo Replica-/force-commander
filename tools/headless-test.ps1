@@ -24,6 +24,7 @@ if ($Size -ge 0) { $args += "--size=$Size" }
 if ($InputScript) { $args += "--input=$InputScript" }
 if ($Aspect) { $args += "--aspect=$Aspect" }
 if ($Affinity) { $args += "--affinity=$Affinity" }
+if ($env:FCTEST_SPLIT_THREADS) { $args += "--split-threads=$($env:FCTEST_SPLIT_THREADS)" }
 $ratio = 0
 if ($Aspect -match '^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$') { $ratio = [double]$Matches[1] / [double]$Matches[2] }
 elseif ($Aspect -match '^\d+(\.\d+)?$') { $ratio = [double]$Aspect }

@@ -69,6 +69,29 @@ Facts found so far (2026-11-30):
   by hover tests on off-centre units). Hover boxes stay on the last hovered unit, so only the
   first hover in a test is meaningful.
 - Find FOV readers/writers with `FCFIX_WATCH_FOV=1` (hardware watchpoint, logs code addresses).
+- Performance (2026-12-01, headless uncapped): raw rendering is not the limit (300-600 fps
+  in a mission); play is vsync-capped at 60 Hz. dgVoodoo's DDraw.dll is packed: don't walk
+  its import table; fcfix hotpatches d3d11.dll/dxgi.dll exports (mov edi,edi prologue)
+  instead. dgVoodoo makes a 1x1 and a 1280x960 swap chain (R8G8B8A8, blt model) and gets
+  its factory from the device. Flip model + vsync stalls on the hidden desktop, so headless
+  forces vsync off. Thread split = best throughput; low latency costs uncapped fps (by
+  design). The 70-130 ms hitches in missions happen in every configuration (game-side).
+  Benchmark: `tools\bench.ps1 -Label x -Env @{FCFIX_LOW_LATENCY='0'; FCTEST_SPLIT_THREADS='0'}`.
+- Missions (forcecommand.rpk strings): campaign miss01..miss24 titled Desert Training x3,
+  Assault on Ruul x2, Crisis on Sarapin x2, The Trap at Yavin IV, The Battle of Hoth,
+  Surprise at Endor, The Massacre on Abridon x3, Escape From Kalaan, Return to Ruul x2,
+  The Walker Gambit x2, Redemption at Abridon x2, The Alliance Strikes Back, The Siege of
+  Coruscant x3. A level-select screen exists ("IMPERIAL MISSIONS / REBEL MISSIONS").
+- Profile Players\FoCom000.sfe (1920 bytes): len-prefixed name at 0x0, int at 0x14 =
+  campaign progress (0 = Desert Training; non-zero -> Campaign loads the "Imperial Briefing
+  Room" hub), second len-prefixed string at 0x769. Cheat names: "TheWorldIsYours" (double-
+  click a NEWLY created player = level select; could not trigger it with scripted input),
+  "TheGalaxyIsYours" (in-mission: Ctrl+W wins, M = command points). Saves: GameFiles\*.sav.
+- HUD 3D stages: mission frame has 8 stages; HUD 3D panels render in the depth slices from
+  0.038 and 0.009 and must NOT be widened (else parked slide-in panels appear at the sides).
+- Scripted mouse: moves are handed out 8 units per poll (no acceleration); 0.8 px per unit;
+  the parked cursor sits at about (6,3). Input actions: key=, click, dclick, move=, type=,
+  wmdbl=x/y, altf4, blur=ms.
 - Other test switches: `FCFIX_AUDIO_LOG=1` (Miles calls, file opens, DirectSound streaming
   every 3 s), `FCFIX_TEST_NO_FAKE=1` (reproduce the lost-mode spin),
   `FCFIX_NO_MUSIC_PRIORITY=1` (no feeder boost). Launcher `--affinity=<mask>` per run.

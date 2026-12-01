@@ -54,6 +54,15 @@ const char kDefaultIni[] =
     "; true = freeze the game (and mute it) while its window isn't in front\r\n"
     "PauseInBackground=true\r\n"
     "\r\n"
+    "[Performance]\r\n"
+    "; true = only the game's own threads stay on the AffinityMask cores; dgVoodoo, the\r\n"
+    "; graphics driver and audio use the other cores (smoother). Needs fcfix.dll.\r\n"
+    "GameThreadsOnOneCore=true\r\n"
+    "; true = at most one frame queued and a modern (flip-model) swap chain: less input lag\r\n"
+    "LowLatency=true\r\n"
+    "; true = cap at the monitor's refresh rate; false = uncapped, tearing allowed\r\n"
+    "VSync=true\r\n"
+    "\r\n"
     "[Widescreen]\r\n"
     "; off, auto (your screen's shape), 16:9, 16:10, 21:9, or a number such as 1.7778.\r\n"
     "; Shows more of the battlefield at the sides. Needs fcfix.dll and a dgVoodoo renderer.\r\n"
@@ -631,6 +640,13 @@ int PrepareAndLaunch(const AppContext& ctx, const LaunchOptions& options) {
     SetEnvironmentVariableW(L"FCFIX_INPUT", options.inputScript.empty() ? nullptr : options.inputScript.c_str());
     SetEnvironmentVariableW(L"FCFIX_ASPECT", options.aspect.empty() ? nullptr : options.aspect.c_str());
     SetEnvironmentVariableW(L"FCFIX_MANAGE_WINDOW", manageWindow ? L"1" : nullptr);
+    // Game threads on one core (default): give the process all cores so dgVoodoo, the
+    // graphics driver and Windows audio run freely, and let fcfix keep only the game's own
+    // threads on `affinity`. Without fcfix, fall back to pinning the whole process.
+    bool threadsOnly = loadFix && affinity &&
+                       (options.splitThreads >= 0 ? options.splitThreads == 1
+                                                  : Lower(IniGet(ctx.launcherIni, L"Performance", L"GameThreadsOnOneCore", L"true")) != L"false");
+    SetEnvironmentVariableW(L"FCFIX_GAME_CORES", threadsOnly ? std::to_wstring((unsigned long long)affinity).c_str() : nullptr);
     SetEnvironmentVariableW(L"FCFIX_START_MODE", (options.headless || !startFullscreen) ? L"windowed" : L"fullscreen");
 
     STARTUPINFOW si = {sizeof(si)};
@@ -654,7 +670,9 @@ int PrepareAndLaunch(const AppContext& ctx, const LaunchOptions& options) {
                         game.resDir.c_str(), &si, &pi))
         Fail(L"Could not start focom.exe (error " + std::to_wstring(GetLastError()) + L").");
 
-    if (affinity) {
+    if (threadsOnly) {
+        Log("CPU: process on all cores, game threads on mask 0x%llx (via fcfix)", (unsigned long long)affinity);
+    } else if (affinity) {
         DWORD_PTR procMask, sysMask;
         GetProcessAffinityMask(pi.hProcess, &procMask, &sysMask);
         DWORD_PTR use = affinity & sysMask;

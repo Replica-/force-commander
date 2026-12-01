@@ -57,6 +57,20 @@ With `fcfix.dll` and a dgVoodoo renderer, the game runs in a window that `fcfix`
 While the game window is active it captures the mouse (as the original did); use
 Alt+Tab or the Windows key to get out.
 
+### Performance and input lag
+
+`[Performance]` in `fclauncher.ini` (also in the launcher window):
+
+- `GameThreadsOnOneCore=true`: instead of pinning the whole game to one CPU core, only the
+  game's own threads stay on `AffinityMask`; dgVoodoo, the graphics driver and Windows audio
+  use the other cores. Measured headless: ~5-10% more throughput and fewer menu hitches.
+- `LowLatency=true`: dgVoodoo's Direct3D 11 device queues at most one frame and its swap
+  chain uses the modern flip model (no extra compositor copy). This trades raw uncapped
+  frame rate for less input lag, typically 1-2 frames instead of 3-4.
+- `VSync=true`: frame rate locked to the monitor. `false`: uncapped, tearing allowed.
+
+Measure with `tools\bench.ps1` (headless, uncapped, nothing on screen).
+
 ### Music
 
 The game's music engine (iMUSE) streams into a very small looping sound buffer (under half

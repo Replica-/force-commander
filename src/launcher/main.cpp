@@ -50,6 +50,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
             else if (a.rfind(L"--input=", 0) == 0) opts.inputScript = a.substr(8);
             else if (a.rfind(L"--aspect=", 0) == 0) opts.aspect = a.substr(9);
             else if (a.rfind(L"--affinity=", 0) == 0) opts.affinity = (long long)wcstoull(a.c_str() + 11, nullptr, 0);
+            else if (a.rfind(L"--split-threads=", 0) == 0) opts.splitThreads = _wtoi(a.c_str() + 16);
             else if (a.rfind(L"--ui-screenshot=", 0) == 0) uiShot = a.substr(16);
             else bad = a;
         }

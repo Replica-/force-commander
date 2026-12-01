@@ -20,8 +20,10 @@
 #include <d3d.h>
 #include <dinput.h>
 #include <dsound.h>
+#include <dxgi1_5.h>
 
 #include <intrin.h>
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -68,6 +70,8 @@ void MaybePauseInBackground();     // called from the game's message loop
 bool g_audioLog = false;           // FCFIX_AUDIO_LOG=1: log sounds and music streaming
 void ReportMusicStreams();
 void PauseMusic(bool pause);       // stop/restart the game's looping music buffers
+void PinGameThread(const char* what);  // keep a game thread on the game's core mask
+void HookDgVoodoo(HMODULE ddraw);
 void RequestWindowMode();          // re-apply fcfix's window mode soon (after the game/dgVoodoo resize it)
 
 // Rate limiter: true for the first `limit` calls with this key.
@@ -96,19 +100,27 @@ void HookVtable(void* obj, int index, Fn hook, Fn& original) {
     PatchPointer(&vtbl[index], reinterpret_cast<void*>(hook));
 }
 
-// Patches the main module's import of `dll!func`. Returns the original or nullptr.
-void* HookImport(const char* dll, const char* func, void* hook) {
-    auto base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+// Patches `module`'s import of `dll!func`. Returns the original or nullptr.
+void* HookImportIn(HMODULE module, const char* dll, const char* func, void* hook) {
+    auto base = reinterpret_cast<BYTE*>(module);
+    if (!base) return nullptr;
     auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
     auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    DWORD imageSize = nt->OptionalHeader.SizeOfImage;
+    auto inImage = [&](DWORD rva) { return rva && rva < imageSize; };
     auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return nullptr;
-    for (auto imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; ++imp) {
+    if (!inImage(dir.VirtualAddress)) return nullptr;
+    // Bounded walk: packed modules can have unusual import tables.
+    int descriptors = 0;
+    for (auto imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name && descriptors < 256; ++imp, ++descriptors) {
+        if (!inImage(imp->Name) || !inImage(imp->FirstThunk)) break;
         if (_stricmp(reinterpret_cast<char*>(base + imp->Name), dll) != 0) continue;
-        auto names = reinterpret_cast<IMAGE_THUNK_DATA*>(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+        if (!inImage(imp->OriginalFirstThunk)) return nullptr;  // no name table to match against
+        auto names = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->OriginalFirstThunk);
         auto addrs = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
-        for (; names->u1.AddressOfData; ++names, ++addrs) {
+        for (int n = 0; names->u1.AddressOfData && n < 4096; ++names, ++addrs, ++n) {
             if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+            if (!inImage((DWORD)names->u1.AddressOfData)) break;
             auto byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
             if (strcmp(reinterpret_cast<char*>(byName->Name), func) != 0) continue;
             void* original = reinterpret_cast<void*>(addrs->u1.Function);
@@ -117,6 +129,11 @@ void* HookImport(const char* dll, const char* func, void* hook) {
         }
     }
     return nullptr;
+}
+
+// Patches the game's (main module's) import of `dll!func`.
+void* HookImport(const char* dll, const char* func, void* hook) {
+    return HookImportIn(GetModuleHandleW(nullptr), dll, func, hook);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -179,8 +196,9 @@ HRESULT WINAPI hSetTransform(IDirect3DDevice7* dev, D3DTRANSFORMSTATETYPE state,
             wide._12 /= g_wideScale;
             wide._32 /= g_wideScale;
             what = "3D camera, y restored";
-        } else if (perspective) {
-            // A perspective view we didn't widen at the source: squeeze it instead.
+        } else if (perspective && g_wideHud) {
+            // A 3D view we didn't widen (the HUD's 3D panels): with a centred HUD, squeeze it
+            // like the 2D layer; with a stretched HUD it is stretched like the 2D layer.
             wide._11 *= g_wideScale;
             wide._21 *= g_wideScale;
             wide._31 *= g_wideScale;
@@ -217,7 +235,12 @@ HRESULT WINAPI hSetTransform(IDirect3DDevice7* dev, D3DTRANSFORMSTATETYPE state,
     return oSetTransform(dev, state, m);
 }
 
+// Which depth slice each stage camera renders into (learned from its SetViewport call).
+BYTE* g_curStageCamera = nullptr;
+std::map<BYTE*, float> g_stageMinZ;
+
 HRESULT WINAPI hSetViewport(IDirect3DDevice7* dev, LPD3DVIEWPORT7 vp) {
+    if (vp && g_curStageCamera) g_stageMinZ[g_curStageCamera] = vp->dvMinZ;
     if (vp && memcmp(vp, &g_lastVp, sizeof(*vp)) != 0) {
         if (Budget("vp", 40))
             Log("SetViewport x=%lu y=%lu w=%lu h=%lu z=%.2f..%.2f", vp->dwX, vp->dwY, vp->dwWidth, vp->dwHeight, vp->dvMinZ, vp->dvMaxZ);
@@ -293,10 +316,43 @@ BeginScene_t oBeginScene;
 volatile LONG g_flips, g_blts, g_bltFasts, g_locks, g_scenes;
 DWORD g_lastReport;
 
+// Frame timing between Flips (the game presents once per frame).
+LARGE_INTEGER g_qpcFreq, g_lastFlipQpc;
+double g_frameMsSum, g_frameMsMax;
+unsigned g_frameCount;
+std::vector<float> g_frameMs;
+
+void NoteFrame() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (!g_qpcFreq.QuadPart) QueryPerformanceFrequency(&g_qpcFreq);
+    if (g_lastFlipQpc.QuadPart && !g_paused) {
+        double ms = (now.QuadPart - g_lastFlipQpc.QuadPart) * 1000.0 / g_qpcFreq.QuadPart;
+        g_frameMsSum += ms;
+        if (ms > g_frameMsMax) g_frameMsMax = ms;
+        ++g_frameCount;
+        if (g_frameMs.size() < 20000) g_frameMs.push_back((float)ms);
+    }
+    g_lastFlipQpc = now;
+}
+
+void ReportFrameTimes() {
+    if (!g_frameCount) return;
+    std::vector<float> v = g_frameMs;
+    std::sort(v.begin(), v.end());
+    float p99 = v[std::min(v.size() - 1, (size_t)(v.size() * 0.99))];
+    Log("frames (3s): %u, avg %.1f fps (%.2f ms), 99%% under %.2f ms, worst %.2f ms", g_frameCount,
+        1000.0 * g_frameCount / g_frameMsSum, g_frameMsSum / g_frameCount, p99, g_frameMsMax);
+    g_frameMsSum = g_frameMsMax = 0;
+    g_frameCount = 0;
+    g_frameMs.clear();
+}
+
 void ReportActivity() {
     DWORD now = GetTickCount();
     if (now - g_lastReport < 3000) return;
     g_lastReport = now;
+    ReportFrameTimes();
     Log("activity (3s): flips=%ld blts=%ld bltfast=%ld locks=%ld beginscene=%ld endscene-total=%u",
         InterlockedExchange(&g_flips, 0), InterlockedExchange(&g_blts, 0), InterlockedExchange(&g_bltFasts, 0),
         InterlockedExchange(&g_locks, 0), InterlockedExchange(&g_scenes, 0), g_frames);
@@ -390,6 +446,7 @@ DWORD g_windowSetupTick;      // set when the game window is known
 
 HRESULT WINAPI hFlip(IDirectDrawSurface7* s, LPDIRECTDRAWSURFACE7 o, DWORD f) {
     InterlockedIncrement(&g_flips);
+    NoteFrame();
     g_clearNextScene = true;
     ReportActivity();
     if (!g_shotFrames.empty() && g_shotFrames.count(g_frames)) {
@@ -563,6 +620,7 @@ void UpdateMouseClip();
 
 BOOL WINAPI hPeekMessageA(LPMSG m, HWND w, UINT a, UINT b, UINT r) {
     InterlockedIncrement(&g_peekMsg);
+    PinGameThread("main");
     MaybePauseInBackground();
     UpdateMouseClip();
     return oPeekMessageA(m, w, a, b, r);
@@ -579,7 +637,7 @@ void QueueMouse(DWORD ofs, DWORD data);  // with the DirectInput hooks below
 //   blur=<ms>         act as if the game window were in the background for <ms> (pause test)
 struct InputStep {
     DWORD at;
-    char action[32];
+    char action[64];
 };
 std::vector<InputStep> g_inputSteps;
 
@@ -610,6 +668,33 @@ void RunInputStep(const InputStep& st) {
         QueueMouse(DIMOFS_BUTTON0, 0x80);
         Sleep(120);
         QueueMouse(DIMOFS_BUTTON0, 0x00);
+    } else if (strcmp(st.action, "dclick") == 0) {
+        for (int i = 0; i < 2; ++i) {
+            QueueMouse(DIMOFS_BUTTON0, 0x80);
+            Sleep(70);
+            QueueMouse(DIMOFS_BUTTON0, 0x00);
+            Sleep(90);
+        }
+    } else if (strncmp(st.action, "wmdbl=", 6) == 0) {
+        // Windows double-click at game coordinates x/y (640x480 space, scaled to the client).
+        int gx = 0, gy = 0;
+        sscanf(st.action + 6, "%d/%d", &gx, &gy);
+        RECT rc;
+        GetClientRect(g_gameWnd, &rc);
+        LPARAM pos = MAKELPARAM(gx * rc.right / 640, gy * rc.bottom / 480);
+        PostMessageW(g_gameWnd, WM_MOUSEMOVE, 0, pos);
+        PostMessageW(g_gameWnd, WM_LBUTTONDOWN, MK_LBUTTON, pos);
+        PostMessageW(g_gameWnd, WM_LBUTTONUP, 0, pos);
+        PostMessageW(g_gameWnd, WM_LBUTTONDBLCLK, MK_LBUTTON, pos);
+        PostMessageW(g_gameWnd, WM_LBUTTONUP, 0, pos);
+    } else if (strncmp(st.action, "type=", 5) == 0) {
+        for (const char* c = st.action + 5; *c; ++c) {
+            PostMessageA(g_gameWnd, WM_CHAR, (WPARAM)(unsigned char)*c, 1);
+            Sleep(40);
+        }
+    } else if (strcmp(st.action, "altf4") == 0) {
+        UINT scan = MapVirtualKeyW(VK_F4, MAPVK_VK_TO_VSC);
+        PostMessageW(g_gameWnd, WM_SYSKEYDOWN, VK_F4, 1 | (scan << 16) | (1 << 29));
     } else if (strncmp(st.action, "blur=", 5) == 0) {
         g_testBlurUntil = GetTickCount() + (DWORD)atoi(st.action + 5);
     } else if (strncmp(st.action, "move=", 5) == 0) {
@@ -734,7 +819,18 @@ void KeepAspectWhileSizing(WPARAM edge, RECT* r) {
     else r->right = r->left + cw + fw;
 }
 
+// Alt+F4 / the close button: the game ignores close requests, so end it right away.
+void QuitGameNow(const char* why) {
+    Log("Quit: %s - ending the game", why);
+    ClipCursor(nullptr);
+    if (g_log) fflush(g_log);
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
 LRESULT CALLBACK FixWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_SYSKEYDOWN && wp == VK_F4 && (lp & (1 << 29))) QuitGameNow("Alt+F4");
+    if (msg == WM_CLOSE) QuitGameNow("window closed");
+    if (msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_CLOSE) QuitGameNow("window closed");
     if (g_manageWindow) {
         switch (msg) {
             case WM_FCFIX_APPLY:
@@ -844,6 +940,7 @@ struct TimerThunk {
 };
 void CALLBACK TimerThunkProc(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR a, DWORD_PTR b) {
     auto* t = reinterpret_cast<TimerThunk*>(user);
+    PinGameThread("timer");  // the game's timer callbacks run with its other threads
     while (g_paused) Sleep(15);
     t->proc(id, msg, t->user, a, b);
     if (!t->periodic) delete t;
@@ -1111,10 +1208,15 @@ HRESULT WINAPI hDIGetState(IDirectInputDeviceA* d, DWORD n, LPVOID data) {
         auto* ms = static_cast<DIMOUSESTATE*>(data);
         memset(data, 0, n);
         EnterCriticalSection(&g_inputLock);
-        ms->lX = g_pendingDx;
-        ms->lY = g_pendingDy;
+        // Hand out scripted movement in small steps: big single jumps get accelerated by
+        // the game, which makes scripted positions unpredictable.
+        LONG sx = std::max(-8L, std::min(8L, g_pendingDx));
+        LONG sy = std::max(-8L, std::min(8L, g_pendingDy));
+        ms->lX = sx;
+        ms->lY = sy;
         ms->rgbButtons[0] = g_button0 ? 0x80 : 0;
-        g_pendingDx = g_pendingDy = 0;
+        g_pendingDx -= sx;
+        g_pendingDy -= sy;
         g_mouseQueue.clear();
         LeaveCriticalSection(&g_inputLock);
         hr = DI_OK;
@@ -1202,6 +1304,28 @@ std::map<BYTE*, float> g_stageAspect;
 
 bool IsWidePerspective(const BYTE* camera) { return camera && g_wideScale != 1.0f && camera[0x54] && camera[0x57]; }
 
+// A stage drawn into the front depth slices is the HUD's 3D panels, not the world (checked
+// in a mission: excluding the 0.038 stage removes the parked panels and leaves the units
+// untouched). Learned from the stage's own SetViewport call on an earlier frame.
+bool IsHudStage(BYTE* camera) {
+    auto it = g_stageMinZ.find(camera);
+    if (it == g_stageMinZ.end()) return false;
+    // Test switch: FCFIX_NOWIDEN_SLICES="0.509,0.038" also treats stages starting at
+    // those depths as HUD.
+    static std::vector<float> extra = [] {
+        std::vector<float> v;
+        char s[128];
+        if (GetEnvironmentVariableA("FCFIX_NOWIDEN_SLICES", s, sizeof(s)))
+            for (char* t = strtok(s, ","); t; t = strtok(nullptr, ",")) v.push_back((float)atof(t));
+        return v;
+    }();
+    for (float z : extra)
+        if (fabsf(it->second - z) < 0.002f) return true;
+    // Mission layout (back to front): sky 0.991, 2D 0.981, world 0.509, HUD 3D 0.038
+    // (objectives frame, slide-in panels), 2D 0.028 / 0.019, HUD 3D 0.009, 2D 0.000.
+    return it->second < 0.1f;
+}
+
 void WidenCameraFov(BYTE* camera, const char* where) {
     float* tanHalf = reinterpret_cast<float*>(camera + 0x58);
     if (*tanHalf <= 0.0f || g_wideFovs.count(*tanHalf)) return;
@@ -1273,8 +1397,38 @@ void ArmFovWatch(BYTE* camera) {
 
 void __fastcall hStageCamera(void* self, void* /*edx*/, BYTE* camera) {
     if (g_watchFov && !g_watchArmed && camera && camera[0x54] && camera[0x57]) ArmFovWatch(camera);
+    if (camera && g_stageMinZ.count(camera)) {
+        static std::set<BYTE*> described;
+        if (described.insert(camera).second && described.size() < 30)
+            Log("stage %p: %s, depth slice from %.3f, tan(fov/2) %.4f, near %.1f", camera,
+                camera[0x54] ? "perspective" : "orthographic", g_stageMinZ[camera],
+                *reinterpret_cast<float*>(camera + 0x58), *reinterpret_cast<float*>(camera + 0x34));
+    }
+    if (camera && !camera[0x54]) {  // learn the depth slice of 2D stages too (for the log)
+        g_curStageCamera = camera;
+        oStageCamera(self, camera);
+        g_curStageCamera = nullptr;
+        return;
+    }
     // +0x54: perspective camera (orthographic 2D stages use the same struct with +0x58 as
     // the view width; those are handled in SetTransform instead).
+    if (IsWidePerspective(camera) && IsHudStage(camera)) {
+        // The HUD's 3D panels (objectives frame, slide-in map/score panels parked just
+        // off-screen): keep their original view so nothing parked becomes visible and HUD
+        // clicks stay exact. Undo any widening that reached this camera through a copy.
+        float* tanHalf = reinterpret_cast<float*>(camera + 0x58);
+        if (g_wideFovs.count(*tanHalf)) *tanHalf *= g_wideScale;
+        auto it = g_stageAspect.find(camera);
+        if (it != g_stageAspect.end() && it->second == *reinterpret_cast<float*>(camera + 0xf8)) {
+            *reinterpret_cast<float*>(camera + 0xf8) /= g_wideScale;
+            g_stageAspect.erase(it);
+        }
+        if (Budget("hudstage", 5)) Log("Widescreen: stage %p is a HUD 3D stage (front depth slice); not widened", camera);
+        g_curStageCamera = camera;
+        oStageCamera(self, camera);
+        g_curStageCamera = nullptr;
+        return;
+    }
     if (IsWidePerspective(camera)) {
         WidenCameraFov(camera, "stage");
         // Culling's vertical extent is fov * aspect(+0xf8) * H/W; scale the aspect so the
@@ -1288,7 +1442,9 @@ void __fastcall hStageCamera(void* self, void* /*edx*/, BYTE* camera) {
             if (Budget("aspect", 10)) Log("Widescreen: stage %p aspect %.4f -> %.4f", camera, original, *aspect);
         }
         g_inWideCamera = true;
+        g_curStageCamera = camera;
         oStageCamera(self, camera);
+        g_curStageCamera = nullptr;
         g_inWideCamera = false;
         return;
     }
@@ -1684,12 +1840,294 @@ void HookAudio() {
 }
 
 // ---------------------------------------------------------------------------------------
+// Performance
+//
+// * Game threads on one core: the original setup pinned the WHOLE process to one core,
+//   so dgVoodoo, the graphics driver and Windows audio fought the game for it. Now the
+//   launcher gives the process all cores and fcfix keeps only the game's own threads (main
+//   thread, threads it creates, its multimedia-timer callbacks) on the old core mask.
+// * Low latency: dgVoodoo loads Direct3D 11 / DXGI itself. fcfix wraps those so the device
+//   queues at most one frame and the swap chain uses the flip model (no extra compositor
+//   copy; direct "independent flip" in borderless full screen). With VSync off, tearing is
+//   allowed so the frame rate isn't capped at the monitor's refresh.
+
+DWORD_PTR g_gameCoreMask = 0;  // FCFIX_GAME_CORES (0 = leave threads alone)
+bool g_lowLatency = true;      // [Performance] LowLatency
+bool g_vsync = true;           // [Performance] VSync
+
+void PinGameThread(const char* what) {
+    static thread_local bool pinned = false;
+    if (!g_gameCoreMask || pinned) return;
+    pinned = true;
+    DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), g_gameCoreMask);
+    Log("Performance: %s thread %lu kept on the game core mask 0x%lx (was 0x%lx)", what, GetCurrentThreadId(),
+        (DWORD)g_gameCoreMask, (DWORD)prev);
+}
+
+using CreateThread_t = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD);
+CreateThread_t oCreateThread;
+HANDLE WINAPI hCreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stack, LPTHREAD_START_ROUTINE start, LPVOID param, DWORD flags, LPDWORD id) {
+    HANDLE h = oCreateThread(sa, stack, start, param, flags | CREATE_SUSPENDED, id);
+    if (h) {
+        if (g_gameCoreMask) SetThreadAffinityMask(h, g_gameCoreMask);
+        if (!(flags & CREATE_SUSPENDED)) ResumeThread(h);
+        if (Budget("mkthread", 20)) Log("Performance: game created thread %lu (start %p)%s", GetThreadId(h), start, g_gameCoreMask ? ", kept on game cores" : "");
+    }
+    return h;
+}
+
+// ---- Direct3D 11 / DXGI (through dgVoodoo's own GetProcAddress) ----
+using D3D11CreateDevice_t = HRESULT(WINAPI*)(void*, int, HMODULE, UINT, const void*, UINT, UINT, void**, void*, void**);
+using D3D11CreateDeviceAndSwapChain_t = HRESULT(WINAPI*)(void*, int, HMODULE, UINT, const void*, UINT, UINT,
+                                                         DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, void**, void*, void**);
+using CreateDXGIFactory_t = HRESULT(WINAPI*)(REFIID, void**);
+using CreateDXGIFactory1_t = CreateDXGIFactory_t;
+using CreateDXGIFactory2_t = HRESULT(WINAPI*)(UINT, REFIID, void**);
+using CreateSwapChain_t = HRESULT(WINAPI*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+using Present_t = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+using ResizeBuffers_t = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using GetProcAddress_t = FARPROC(WINAPI*)(HMODULE, LPCSTR);
+
+D3D11CreateDevice_t oD3D11CreateDevice;
+D3D11CreateDeviceAndSwapChain_t oD3D11CreateDeviceAndSwapChain;
+CreateDXGIFactory_t oCreateDXGIFactory, oCreateDXGIFactory1;
+CreateDXGIFactory2_t oCreateDXGIFactory2;
+CreateSwapChain_t oCreateSwapChain;
+Present_t oPresent;
+ResizeBuffers_t oResizeBuffers;
+GetProcAddress_t oDgGetProcAddress;
+
+bool g_flipModel = false;  // our swap chain upgrade is active
+bool g_tearing = false;    // ...with tearing allowed (VSync off)
+
+void HookFactory(void* factory);
+
+void LimitFrameQueue(IUnknown* device) {
+    IDXGIDevice1* d = nullptr;
+    if (device && SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice1), reinterpret_cast<void**>(&d)))) {
+        HRESULT hr = d->SetMaximumFrameLatency(1);
+        if (Budget("framelat", 3)) Log("Performance: Direct3D 11 device limited to 1 queued frame (hr=0x%08lx)", hr);
+        // dgVoodoo may get its factory from the device rather than CreateDXGIFactory*.
+        IDXGIAdapter* adapter = nullptr;
+        if (SUCCEEDED(d->GetAdapter(&adapter))) {
+            IDXGIFactory* f = nullptr;
+            if (SUCCEEDED(adapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&f)))) {
+                HookFactory(f);
+                f->Release();
+            }
+            adapter->Release();
+        }
+        d->Release();
+    }
+}
+
+HRESULT WINAPI hPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    if (g_flipModel && !(flags & DXGI_PRESENT_TEST)) {
+        if (g_vsync) {
+            sync = 1;
+        } else {
+            sync = 0;
+            if (g_tearing) flags |= DXGI_PRESENT_ALLOW_TEARING;
+        }
+    }
+    HRESULT hr = oPresent(sc, sync, flags);
+    if (FAILED(hr) && Budget("presentfail", 5)) Log("Present(%u, 0x%x) failed 0x%08lx", sync, flags, hr);
+    return hr;
+}
+
+HRESULT WINAPI hResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) {
+    if (g_flipModel) {
+        if (count == 1) count = 0;  // keep our buffer count (flip model needs 2+)
+        if (g_tearing) flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
+    HRESULT hr = oResizeBuffers(sc, count, w, h, fmt, flags);
+    if (Budget("resize", 10)) Log("ResizeBuffers(%u, %ux%u) -> 0x%08lx", count, w, h, hr);
+    return hr;
+}
+
+bool FlipModelFormat(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+           f == DXGI_FORMAT_R10G10B10A2_UNORM;
+}
+
+void HookSwapChain(IDXGISwapChain* sc) {
+    HookVtable(sc, 8, hPresent, oPresent);
+    HookVtable(sc, 13, hResizeBuffers, oResizeBuffers);
+}
+
+HRESULT WINAPI hCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out) {
+    if (!desc) return oCreateSwapChain(f, dev, desc, out);
+    Log("dgVoodoo swap chain: %ux%u format %d, %u buffer(s), swap effect %d, %u sample(s), windowed %d, flags 0x%x",
+        desc->BufferDesc.Width, desc->BufferDesc.Height, desc->BufferDesc.Format, desc->BufferCount, desc->SwapEffect,
+        desc->SampleDesc.Count, desc->Windowed, desc->Flags);
+    // We handle Alt+Enter ourselves; DXGI's own handler would try exclusive full screen.
+    if (desc->OutputWindow) f->MakeWindowAssociation(desc->OutputWindow, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+    if (g_lowLatency && desc->Windowed && desc->SampleDesc.Count == 1 && FlipModelFormat(desc->BufferDesc.Format)) {
+        DXGI_SWAP_CHAIN_DESC d = *desc;
+        d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        if (d.BufferCount < 2) d.BufferCount = 2;
+        bool tearing = false;
+        if (!g_vsync) {
+            IDXGIFactory5* f5 = nullptr;
+            if (SUCCEEDED(f->QueryInterface(__uuidof(IDXGIFactory5), reinterpret_cast<void**>(&f5)))) {
+                BOOL allow = FALSE;
+                tearing = SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof(allow))) && allow;
+                f5->Release();
+            }
+            if (tearing) d.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        }
+        HRESULT hr = oCreateSwapChain(f, dev, &d, out);
+        if (SUCCEEDED(hr) && out && *out) {
+            g_flipModel = true;
+            g_tearing = tearing;
+            HookSwapChain(*out);
+            Log("Performance: flip-model swap chain (%u buffers), vsync %s%s", d.BufferCount, g_vsync ? "on" : "off",
+                tearing ? ", tearing allowed" : "");
+            return hr;
+        }
+        Log("Performance: flip-model swap chain refused (0x%08lx); using dgVoodoo's own", hr);
+    } else if (g_lowLatency) {
+        Log("Performance: swap chain left as is (not windowed, multisampled or unsupported format)");
+    }
+    return oCreateSwapChain(f, dev, desc, out);
+}
+
+// IDXGIFactory2::CreateSwapChainForHwnd (newer dgVoodoo builds use this).
+using CreateSwapChainForHwnd_t = HRESULT(WINAPI*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                                  const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+CreateSwapChainForHwnd_t oCreateSwapChainForHwnd;
+
+HRESULT WINAPI hCreateSwapChainForHwnd(IDXGIFactory2* f, IUnknown* dev, HWND wnd, const DXGI_SWAP_CHAIN_DESC1* desc,
+                                       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* out, IDXGISwapChain1** sc) {
+    if (!desc) return oCreateSwapChainForHwnd(f, dev, wnd, desc, fs, out, sc);
+    Log("dgVoodoo swap chain (ForHwnd): %ux%u format %d, %u buffer(s), swap effect %d, %u sample(s), flags 0x%x, %s",
+        desc->Width, desc->Height, desc->Format, desc->BufferCount, desc->SwapEffect, desc->SampleDesc.Count, desc->Flags,
+        fs && !fs->Windowed ? "full screen" : "windowed");
+    if (wnd) f->MakeWindowAssociation(wnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+    bool windowed = !fs || fs->Windowed;
+    if (g_lowLatency && windowed && desc->SampleDesc.Count == 1 && FlipModelFormat(desc->Format)) {
+        DXGI_SWAP_CHAIN_DESC1 d = *desc;
+        d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        if (d.BufferCount < 2) d.BufferCount = 2;
+        d.Scaling = DXGI_SCALING_STRETCH;
+        bool tearing = false;
+        if (!g_vsync) {
+            IDXGIFactory5* f5 = nullptr;
+            if (SUCCEEDED(f->QueryInterface(__uuidof(IDXGIFactory5), reinterpret_cast<void**>(&f5)))) {
+                BOOL allow = FALSE;
+                tearing = SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof(allow))) && allow;
+                f5->Release();
+            }
+            if (tearing) d.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        }
+        HRESULT hr = oCreateSwapChainForHwnd(f, dev, wnd, &d, fs, out, sc);
+        if (SUCCEEDED(hr) && sc && *sc) {
+            g_flipModel = true;
+            g_tearing = tearing;
+            HookSwapChain(*sc);
+            Log("Performance: flip-model swap chain (%u buffers), vsync %s%s", d.BufferCount, g_vsync ? "on" : "off",
+                tearing ? ", tearing allowed" : "");
+            return hr;
+        }
+        Log("Performance: flip-model swap chain refused (0x%08lx); using dgVoodoo's own", hr);
+    }
+    return oCreateSwapChainForHwnd(f, dev, wnd, desc, fs, out, sc);
+}
+
+void HookFactory(void* factory) {
+    if (!factory) return;
+    HookVtable(static_cast<IDXGIFactory*>(factory), 10, hCreateSwapChain, oCreateSwapChain);
+    IDXGIFactory2* f2 = nullptr;
+    if (SUCCEEDED(static_cast<IUnknown*>(factory)->QueryInterface(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&f2)))) {
+        HookVtable(f2, 15, hCreateSwapChainForHwnd, oCreateSwapChainForHwnd);
+        f2->Release();
+    }
+}
+
+HRESULT WINAPI hCreateDXGIFactory(REFIID riid, void** out) {
+    HRESULT hr = oCreateDXGIFactory(riid, out);
+    if (SUCCEEDED(hr) && out) HookFactory(*out);
+    return hr;
+}
+HRESULT WINAPI hCreateDXGIFactory1(REFIID riid, void** out) {
+    HRESULT hr = oCreateDXGIFactory1(riid, out);
+    if (SUCCEEDED(hr) && out) HookFactory(*out);
+    return hr;
+}
+HRESULT WINAPI hCreateDXGIFactory2(UINT flags, REFIID riid, void** out) {
+    HRESULT hr = oCreateDXGIFactory2(flags, riid, out);
+    if (SUCCEEDED(hr) && out) HookFactory(*out);
+    return hr;
+}
+HRESULT WINAPI hD3D11CreateDevice(void* a, int t, HMODULE sw, UINT fl, const void* lv, UINT n, UINT sdk, void** dev, void* got, void** ctx) {
+    HRESULT hr = oD3D11CreateDevice(a, t, sw, fl, lv, n, sdk, dev, got, ctx);
+    if (SUCCEEDED(hr) && g_lowLatency && dev && *dev) LimitFrameQueue(static_cast<IUnknown*>(*dev));
+    return hr;
+}
+HRESULT WINAPI hD3D11CreateDeviceAndSwapChain(void* a, int t, HMODULE sw, UINT fl, const void* lv, UINT n, UINT sdk,
+                                              DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** sc, void** dev, void* got, void** ctx) {
+    HRESULT hr = oD3D11CreateDeviceAndSwapChain(a, t, sw, fl, lv, n, sdk, desc, sc, dev, got, ctx);
+    if (SUCCEEDED(hr) && g_lowLatency && dev && *dev) LimitFrameQueue(static_cast<IUnknown*>(*dev));
+    if (SUCCEEDED(hr) && sc && *sc && Budget("devsc", 2)) Log("dgVoodoo created a swap chain together with its device (left as is)");
+    return hr;
+}
+
+// Hotpatch an exported function of a Windows system DLL. 32-bit system DLLs are built for
+// this: each function starts with a 2-byte `mov edi,edi` and has 5 padding bytes before it.
+// We write `jmp hook` into the padding and a short jump back onto it over the mov; the
+// original stays callable at function+2. Returns that address, or nullptr if the bytes
+// aren't the expected ones (then nothing is changed).
+void* Hotpatch(const char* dll, const char* func, void* hook) {
+    HMODULE m = LoadLibraryA(dll);  // system DLL; kept loaded (dgVoodoo loads it anyway)
+    auto* f = m ? reinterpret_cast<BYTE*>(GetProcAddress(m, func)) : nullptr;
+    if (!f) return nullptr;
+    bool padding = true;
+    for (int i = 1; i <= 5; ++i) padding &= f[-i] == 0xCC || f[-i] == 0x90;
+    if (f[0] != 0x8B || f[1] != 0xFF || !padding) {
+        Log("Performance: %s!%s is not hotpatchable (%02x %02x); left alone", dll, func, f[0], f[1]);
+        return nullptr;
+    }
+    DWORD old;
+    VirtualProtect(f - 5, 7, PAGE_EXECUTE_READWRITE, &old);
+    f[-5] = 0xE9;
+    *reinterpret_cast<DWORD*>(f - 4) = (DWORD)hook - (DWORD)f;  // jmp rel32 from f-5: target - (f-5+5)
+    *reinterpret_cast<WORD*>(f) = 0xF9EB;                       // jmp short -7 (back to f-5)
+    VirtualProtect(f - 5, 7, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), f - 5, 7);
+    return f + 2;
+}
+
+void HookDgVoodoo(HMODULE) {
+    static bool done = false;
+    if (done || !g_lowLatency) return;
+    done = true;
+#define FCFIX_PATCH(dll, fn)                                                                  \
+    o##fn = reinterpret_cast<fn##_t>(Hotpatch(dll, #fn, reinterpret_cast<void*>(h##fn)));
+    FCFIX_PATCH("d3d11.dll", D3D11CreateDevice)
+    FCFIX_PATCH("d3d11.dll", D3D11CreateDeviceAndSwapChain)
+    FCFIX_PATCH("dxgi.dll", CreateDXGIFactory)
+    FCFIX_PATCH("dxgi.dll", CreateDXGIFactory1)
+    FCFIX_PATCH("dxgi.dll", CreateDXGIFactory2)
+#undef FCFIX_PATCH
+    Log("Performance: hotpatched D3D11CreateDevice %d, ...AndSwapChain %d, CreateDXGIFactory %d/%d/%d",
+        oD3D11CreateDevice != nullptr, oD3D11CreateDeviceAndSwapChain != nullptr, oCreateDXGIFactory != nullptr,
+        oCreateDXGIFactory1 != nullptr, oCreateDXGIFactory2 != nullptr);
+}
+
+void HookPerformance() {
+    oCreateThread = reinterpret_cast<CreateThread_t>(HookImport("KERNEL32.dll", "CreateThread", reinterpret_cast<void*>(hCreateThread)));
+    Log("Performance: game cores 0x%lx, low latency %d, vsync %d, CreateThread hook %d", (DWORD)g_gameCoreMask,
+        g_lowLatency, g_vsync, oCreateThread != nullptr);
+}
+
+// ---------------------------------------------------------------------------------------
 // GetProcAddress: the game loads ddraw.dll itself and looks up DirectDrawCreateEx.
 
 using GetProcAddress_t = FARPROC(WINAPI*)(HMODULE, LPCSTR);
 GetProcAddress_t oGetProcAddress;
 
 FARPROC WINAPI hGetProcAddress(HMODULE mod, LPCSTR name) {
+    PinGameThread("main");  // the game's first calls come from its main thread
     FARPROC p = oGetProcAddress(mod, name);
     if (g_audioLog && Budget("gpa", 300)) {
         char path[MAX_PATH] = "";
@@ -1703,6 +2141,7 @@ FARPROC WINAPI hGetProcAddress(HMODULE mod, LPCSTR name) {
         char path[MAX_PATH];
         GetModuleFileNameA(mod, path, MAX_PATH);
         Log("GetProcAddress(DirectDrawCreateEx) from %s", path);
+        HookDgVoodoo(mod);  // dgVoodoo's DDraw.dll: wrap its Direct3D 11 / DXGI setup
         oDirectDrawCreateEx = reinterpret_cast<DirectDrawCreateEx_t>(p);
         return reinterpret_cast<FARPROC>(hDirectDrawCreateEx);
     }
@@ -1759,6 +2198,26 @@ void Init(HMODULE self) {
             g_fullscreen ? "full screen" : "windowed", g_pauseInBackground);
     }
 
+    // Performance: game core mask from the launcher; LowLatency / VSync from [Performance].
+    {
+        char v[32];
+        if (GetEnvironmentVariableA("FCFIX_GAME_CORES", v, sizeof(v))) g_gameCoreMask = (DWORD_PTR)strtoul(v, nullptr, 0);
+        wchar_t ini[MAX_PATH];
+        swprintf(ini, MAX_PATH, L"%sfclauncher.ini", g_dir);
+        auto flagOn = [&](const char* key, const char* def) {
+            char s[16] = "";
+            GetPrivateProfileStringA("Performance", key, def, s, sizeof(s), Narrow(ini).c_str());
+            return _stricmp(s, "false") != 0 && strcmp(s, "0") != 0;
+        };
+        g_lowLatency = flagOn("LowLatency", "true");
+        g_vsync = flagOn("VSync", "true");
+        // A hidden (headless) window is never shown, so a vsynced flip-model Present would
+        // wait on it; headless runs are always uncapped.
+        if (GetEnvironmentVariableA("FCFIX_HEADLESS", v, sizeof(v)) && v[0] == '1') g_vsync = false;
+        if (GetEnvironmentVariableA("FCFIX_VSYNC", v, sizeof(v))) g_vsync = v[0] == '1';
+        if (GetEnvironmentVariableA("FCFIX_LOW_LATENCY", v, sizeof(v))) g_lowLatency = v[0] == '1';
+    }
+
     char flag[8];
     g_headless = GetEnvironmentVariableA("FCFIX_HEADLESS", flag, sizeof(flag)) && flag[0] == '1';
     g_watchFov = GetEnvironmentVariableA("FCFIX_WATCH_FOV", flag, sizeof(flag)) && flag[0] == '1';
@@ -1790,6 +2249,7 @@ void Init(HMODULE self) {
     Log("DirectInput hook: %d", oDirectInputCreateA != nullptr);
     HookAudio();
     HookDisplay();
+    HookPerformance();
     HookGameCode();
     CloseHandle(CreateThread(nullptr, 0, MonitorThread, nullptr, 0, nullptr));
 }

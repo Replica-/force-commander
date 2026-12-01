@@ -10,7 +10,8 @@ param(
     [string]$Aspect = '16:9',
     [int]$Seconds = 60,
     [string]$Out = "$PSScriptRoot\..\build\shots\mission",
-    [int]$Tries = 3
+    [int]$Tries = 3,
+    [string]$Affinity = ''
 )
 Add-Type -AssemblyName System.Drawing
 $nav = (Get-Content "$PSScriptRoot\nav-desert-training.txt" -Raw).Trim()
@@ -33,7 +34,7 @@ function Test-MissionHud([string]$png) {
 }
 
 for ($i = 1; $i -le $Tries; $i++) {
-    & "$PSScriptRoot\headless-test.ps1" -Seconds $Seconds -Shots $Shots -InputScript $nav -Aspect $Aspect -Out $Out | Out-Null
+    & "$PSScriptRoot\headless-test.ps1" -Seconds $Seconds -Shots $Shots -InputScript $nav -Aspect $Aspect -Affinity $Affinity -Out $Out | Out-Null
     $first = Join-Path $Out ("shot_" + ($Shots[0]) + ".png")
     if (Test-MissionHud $first) { "in mission (try $i)"; return }
     "menu route missed (try $i)"

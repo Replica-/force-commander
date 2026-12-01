@@ -35,6 +35,7 @@ struct LaunchOptions {
     std::wstring aspect;            // e.g. L"16:9" or L"off": widescreen aspect for this run
     int screenSize = -1;            // >= 0: game resolution index (Settings\Screen\Size) for this run
     long long affinity = -1;        // >= 0: CPU affinity mask for this run (0 = all cores)
+    int splitThreads = -1;          // 0/1: override [Performance] GameThreadsOnOneCore for this run
 };
 
 void OpenLog(const std::wstring& path);

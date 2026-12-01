@@ -108,7 +108,9 @@ struct Toggle {
 const Toggle kToggles[] = {
     {L"dgVoodoo.General", L"FullScreenMode", L"Start full screen (Alt+Enter)", true},
     {L"Display", L"PauseInBackground", L"Pause in background", true},
-    {L"dgVoodoo.DirectX", L"ForceVerticalSync", L"Force vsync", false},
+    {L"Performance", L"LowLatency", L"Low-latency mode (less input lag)", true},
+    {L"Performance", L"VSync", L"VSync (off = uncapped fps)", true},
+    {L"Performance", L"GameThreadsOnOneCore", L"Other work on spare CPU cores", true},
     {L"dgVoodoo.DirectX", L"dgVoodooWatermark", L"dgVoodoo logo", false},
 };
 
