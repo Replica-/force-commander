@@ -43,7 +43,7 @@ foreach ($bmp in Get-ChildItem $Game -Filter 'fcfix_shot_*.bmp') {
     if ($name -match '^fcfix_shot_10+(\d+)$' -and $name.Length -ge 20) { $name = 'shot_t' + [int]$Matches[1] }
     $png = Join-Path $Out ($name + '.png')
     $img = [System.Drawing.Image]::FromFile($bmp.FullName)
-    if ($ratio -gt 1.34) {
+    if ($ratio -gt 1.34 -and $name -notmatch 'present') {  # present shots are dgVoodoo's real output
         # Show it as the wide screen would: dgVoodoo stretches the frame to the display.
         $wide = New-Object System.Drawing.Bitmap ([int]($img.Height * $ratio)), $img.Height
         $g = [System.Drawing.Graphics]::FromImage($wide)

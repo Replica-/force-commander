@@ -21,12 +21,15 @@
 #include <dinput.h>
 #include <dsound.h>
 #include <dxgi1_5.h>
+#include <d3d11.h>
 #include <wincodec.h>
 
 #include <intrin.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <set>
@@ -64,6 +67,7 @@ std::string Narrow(const std::wstring& w) {
 
 // Display state shared by several hooks; see the "Display" section.
 bool g_manageWindow = false;       // fcfix owns the game window (dgVoodoo runs windowed)
+bool g_freeCursor = false;         // non-exclusive mouse; game cursor follows the Windows one
 bool g_pauseInBackground = true;   // freeze the game while its window isn't in front
 volatile bool g_paused = false;    // currently frozen
 volatile DWORD g_testBlurUntil;    // headless tests: pretend to be in the background until then
@@ -152,6 +156,8 @@ using DrawIndexedPrimitiveVB_t = HRESULT(WINAPI*)(IDirect3DDevice7*, D3DPRIMITIV
 
 SetTransform_t oSetTransform;
 SetViewport_t oSetViewport;
+using ClipStatus_t = HRESULT(WINAPI*)(IDirect3DDevice7*, LPD3DCLIPSTATUS);
+ClipStatus_t oSetClipStatus, oGetClipStatus;
 EndScene_t oEndScene;
 DrawPrimitive_t oDrawPrimitive;
 DrawIndexedPrimitive_t oDrawIndexedPrimitive;
@@ -163,8 +169,13 @@ DrawIndexedPrimitiveVB_t oDrawIndexedPrimitiveVB;
 // Per-interval draw statistics, keyed by "call kind | FVF".
 std::map<unsigned long long, unsigned> g_drawStats;
 unsigned g_frames = 0;
-D3DMATRIX g_lastProj = {};
+D3DMATRIX g_lastProj = {};  // the game's own (unmodified) matrices
+D3DMATRIX g_lastWorld = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+D3DMATRIX g_lastView = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 D3DVIEWPORT7 g_lastVp = {};
+volatile LONG g_drawLogRequest = 0;  // "drawlog" test step: log every draw of the next frame
+bool g_drawLogActive = false;
+unsigned g_drawLogIndex = 0;
 
 void CountDraw(int kind, DWORD fvf, DWORD verts) {
     g_drawStats[((unsigned long long)kind << 32) | fvf] += verts;
@@ -181,21 +192,306 @@ const char* kDrawKind[] = {"DP", "DIP", "DPStrided", "DIPStrided", "DPVB", "DIPV
 //  * 2D (HUD, menus, cursor): orthographic projections are squeezed by k about the centre,
 //    so they show as a centred 4:3 panel with correct proportions.
 float g_wideScale = 1.0f;  // k; 1 = off
-bool g_wideHud = true;     // squeeze the 2D layer (false: stretch it across the screen)
+bool g_wideHud = true;     // squeeze the 2D layer now (false: stretch it across the screen)
 bool g_inWideCamera = false;  // set while a widened camera builds its projection
+
+// ---- Compact HUD ([Widescreen] Hud=compact) ----
+// Menus: the 2D layer is squeezed into a centred 4:3 picture (as Hud=center).
+// Missions: the world fills the screen and the HUD band (the bottom 168 rows of the game's
+// 640x480 screen, plus the MAP/SCORE tabs) is cut into blocks that are drawn at their true
+// shape, scaled by HudScale and pinned to the bottom corners. Every 2D / HUD-3D draw is
+// drawn once per "pass": the pass's viewport is the block's new place on screen (it clips
+// everything else away) and the projection maps the block's old area onto it. Works on any
+// draw, including the HUD frame, which is one mesh in an unreadable vertex buffer. The free
+// cursor maps the Windows cursor back to the block's old area, so the game's own hit tests
+// keep working; the cursor sprite is moved to sit under the Windows cursor.
+enum HudMode { kHudCenter, kHudCompact };
+HudMode g_hudMode = kHudCompact;
+float g_hudScale = 0.75f;
+bool g_missionMode = false;  // the previous frame drew the world: this frame uses the mission layout
+bool g_worldSeen = false;    // this frame has drawn the world so far
+bool g_hudSeen = false;      // this frame has drawn the mission HUD's panel texture
+// The mission HUD's panel art (radar, middle column, command bar, unit list): content hashes
+// of its 256x256 texture (Imperial, Rebel), as in the texture dump's file names. Its
+// presence = mission layout (menus can have a 3D background too).
+bool IsHudPanelTexture(unsigned long long h) { return h == 0x8a5e25cd709d3119ull || h == 0xe27364efb598b728ull; }
+enum ProjKind { kProjFlat, kProjWorld, kProjHud3D };
+ProjKind g_projKind = kProjFlat;  // what the current projection draws
+D3DMATRIX g_devProj = {};         // the projection actually set on the device
+DWORD g_screenW = 640, g_screenH = 480;  // the game's render target
+
+struct HudPass {
+    float sx0, sy0, sx1, sy1;  // source area, 0..1 of the game screen
+    float dx0, dy0, dx1, dy1;  // where it is drawn
+};
+// The engine draws (and clips, culls and picks) the world only above its HUD band. That
+// area is stretched to the full screen height, and the world camera's vertical view is
+// enlarged by the same factor (WorldVStretch) so nothing looks squashed.
+// HUD blocks: the band plus the strip above it (MAP/SCORE tabs, command tooltips).
+std::vector<HudPass> g_worldPasses;  // 3D world draws
+std::vector<HudPass> g_hudPasses;    // 2D / HUD 3D: [0] world area for unknown boxes, [1] for known ones, then the blocks
+const size_t kWorldAreaPasses = 2;
+const float kBandTop = 312.0f / 480, kTabTop = 294.0f / 480;
+// Mission overlays (objectives, pause frame, slide-in panels): a 3D panel drawn with an
+// identity view in a world stage, plus its 2D text and buttons above the HUD band. While one
+// is up, they are drawn as in the menus: the game's screen above the band as a centred 4:3
+// picture at its true shape. (2D of unknown extent only down to the tab strip: below that
+// is the HUD's, which the blocks draw.)
+HudPass g_overlayPass, g_overlayPassTop;
+bool g_overlaySeen = false;    // this frame drew an overlay panel so far
+bool g_overlayActive = false;  // an overlay is up (seen this frame or the last)
+float WorldVStretch();
+
+void BuildHudLayout() {
+    const float k = g_wideScale, s = g_hudScale, e = WorldVStretch();
+    g_overlayPass = {0, 0, 1, kBandTop, 0.5f - k / 2, 0, 0.5f + k / 2, kBandTop};
+    g_overlayPassTop = {0, 0, 1, kTabTop, 0.5f - k / 2, 0, 0.5f + k / 2, kTabTop};
+    g_worldPasses.clear();
+    g_hudPasses.clear();
+    g_worldPasses.push_back({0, 0, 1, e > 1 ? kBandTop : 1, 0, 0, 1, 1});
+    // A draw of unknown extent may reach into the strip: there it belongs to the blocks.
+    g_hudPasses.push_back({0, 0, 1, kTabTop, 0, 0, 1, kTabTop * e});
+    // A draw of known extent is placed by its centre (a unit's label low in the view).
+    g_hudPasses.push_back({0, 0, 1, kBandTop, 0, 0, 1, kBandTop * e});
+    const float split = 274.0f / 640, blockH = (1 - kTabTop) * s;
+    const float lw = split * s * k, rw = (1 - split) * s * k;
+    g_hudPasses.push_back({0, kTabTop, split, 1, 0, 1 - blockH, lw, 1});      // MAP tab, radar, middle column
+    g_hudPasses.push_back({split, kTabTop, 1, 1, 1 - rw, 1 - blockH, 1, 1});  // tooltips, SCORE tab, command bar, unit list
+}
+
+bool CompactHudActive() { return g_hudMode == kHudCompact && g_wideScale != 1.0f; }
+bool g_worldStretch = true;  // FCFIX_WORLD_STRETCH=0: compact HUD blocks only (test switch)
+float WorldVStretch() { return CompactHudActive() && g_worldStretch ? 1 / kBandTop : 1.0f; }
+
+// Where the game cursor must be for a Windows cursor at (u, v) (0..1 of the picture).
+// Sets *dead when it is over the freed part of the HUD band, where the game would still
+// see its HUD: the cursor is parked on a harmless HUD spot and clicks are dropped.
+bool g_cursorDead = false;
+void HudMapCursor(float& u, float& v, bool* dead) {
+    *dead = false;
+    if (!CompactHudActive()) return;
+    if (!g_missionMode) {
+        u = std::max(0.0f, std::min(1.0f, 0.5f + (u - 0.5f) / g_wideScale));
+        return;
+    }
+    for (size_t i = kWorldAreaPasses; i < g_hudPasses.size(); ++i) {
+        const HudPass& p = g_hudPasses[i];
+        if (u >= p.dx0 && u < p.dx1 && v >= p.dy0 && v < p.dy1) {
+            u = p.sx0 + (u - p.dx0) / (p.dx1 - p.dx0) * (p.sx1 - p.sx0);
+            v = p.sy0 + (v - p.dy0) / (p.dy1 - p.dy0) * (p.sy1 - p.sy0);
+            return;
+        }
+    }
+    // An overlay is drawn as the centred 4:3 picture (as the menus).
+    if (g_overlayActive) {
+        u = std::max(0.0f, std::min(1.0f, 0.5f + (u - 0.5f) / g_wideScale));
+        return;
+    }
+    // The world: the engine's view ends at the band. The bottom screen edge still means the
+    // bottom of the game screen, so pushing the mouse down there scrolls as before.
+    if (WorldVStretch() > 1) v = v >= 1 - 2.0f / 480 ? 1.0f : v * kBandTop;
+}
+
+// Projection that draws pixel (x, y) of viewport V at (Ax*x + Bx, Ay*y + By) inside
+// viewport Vn (clip-space post-transform, so it works for 2D and 3D projections alike).
+D3DMATRIX RemapProjection(const D3DMATRIX& P, const D3DVIEWPORT7& V, const D3DVIEWPORT7& Vn, float Ax, float Bx,
+                          float Ay, float By) {
+    float ax = Ax * V.dwWidth / Vn.dwWidth;
+    float bx = 2 * (Ax * V.dwX + Ax * V.dwWidth / 2.0f + Bx - Vn.dwX) / Vn.dwWidth - 1;
+    float ay = Ay * V.dwHeight / Vn.dwHeight;
+    float by = 1 - 2 * (Ay * V.dwY + Ay * V.dwHeight / 2.0f + By - Vn.dwY) / Vn.dwHeight;
+    D3DMATRIX r = P;
+    r._11 = P._11 * ax + P._14 * bx;
+    r._21 = P._21 * ax + P._24 * bx;
+    r._31 = P._31 * ax + P._34 * bx;
+    r._41 = P._41 * ax + P._44 * bx;
+    r._12 = P._12 * ay + P._14 * by;
+    r._22 = P._22 * ay + P._24 * by;
+    r._32 = P._32 * ay + P._34 * by;
+    r._42 = P._42 * ay + P._44 * by;
+    return r;
+}
+
+struct Box {
+    float x0, y0, x1, y1;  // game screen pixels
+    bool known;
+};
+
+// The game cursor (0..1) and the Windows cursor it should be drawn under, for the sprite move.
+float g_gameCursorU = -1, g_gameCursorV, g_osCursorU, g_osCursorV;
+
+// A 3D draw in one of the world stages (thick depth slices), whichever camera it uses.
+bool IsWorldDraw() { return g_projKind != kProjFlat && g_lastVp.dvMaxZ - g_lastVp.dvMinZ > 0.1f; }
+extern bool g_measuring;
+extern bool g_widenNear;
+bool IdentityView();
+
+template <class F>
+HRESULT DrawHudPasses(IDirect3DDevice7* d, const Box& b, F draw) {
+    const D3DVIEWPORT7 V = g_lastVp;
+    const float W = (float)g_screenW, H = (float)g_screenH;
+    const D3DMATRIX P0 = g_devProj;  // what the device has; restored at the end
+    D3DMATRIX P = P0;
+    // A mission overlay's 3D panel (objectives, pause frame, slide-in panels) in a widened
+    // stage: the game's original projection, drawn into the centred 4:3 picture (parked
+    // panels stay outside it).
+    // (The sky also has an identity view, in the far slice from ~0.98.)
+    static int overlayTest = [] { char s[8]; return GetEnvironmentVariableA("FCFIX_OVERLAY", s, sizeof(s)) ? atoi(s) : 1; }();
+    const bool overlay3D = overlayTest && g_widenNear && g_projKind == kProjWorld && V.dvMinZ < 0.5f && IdentityView();
+    const bool world = IsWorldDraw() && !overlay3D;
+    if (overlay3D) {
+        P._11 /= g_wideScale, P._21 /= g_wideScale, P._31 /= g_wideScale, P._41 /= g_wideScale;
+        if (!g_overlaySeen && !g_overlayActive && Budget("overlay", 20)) Log("Compact HUD: overlay panel up");
+        g_overlaySeen = g_overlayActive = overlayTest != 2;  // (FCFIX_OVERLAY=2 test: 2D as before)
+    }
+    if (world && WorldVStretch() > 1) {
+        // The taller world view: scale clip-space y (the pass then stretches it back).
+        const float e = WorldVStretch();
+        P._12 /= e, P._22 /= e, P._32 /= e, P._42 /= e;
+    }
+    if (world && g_measuring) {
+        // The game measures this draw's screen box (clip-status extents) for hover and
+        // picking. Measure it in the game's own screen (taller view, no stretch) with an
+        // invisible copy, then draw it for real and put the measurement back.
+        DWORD blend, src, dst, zwrite;
+        d->GetRenderState(D3DRENDERSTATE_ALPHABLENDENABLE, &blend);
+        d->GetRenderState(D3DRENDERSTATE_SRCBLEND, &src);
+        d->GetRenderState(D3DRENDERSTATE_DESTBLEND, &dst);
+        d->GetRenderState(D3DRENDERSTATE_ZWRITEENABLE, &zwrite);
+        d->SetRenderState(D3DRENDERSTATE_ALPHABLENDENABLE, TRUE);
+        d->SetRenderState(D3DRENDERSTATE_SRCBLEND, D3DBLEND_ZERO);
+        d->SetRenderState(D3DRENDERSTATE_DESTBLEND, D3DBLEND_ONE);
+        d->SetRenderState(D3DRENDERSTATE_ZWRITEENABLE, FALSE);
+        oSetTransform(d, D3DTRANSFORMSTATE_PROJECTION, &P);
+        HRESULT hr = draw();
+        d->SetRenderState(D3DRENDERSTATE_ALPHABLENDENABLE, blend);
+        d->SetRenderState(D3DRENDERSTATE_SRCBLEND, src);
+        d->SetRenderState(D3DRENDERSTATE_DESTBLEND, dst);
+        d->SetRenderState(D3DRENDERSTATE_ZWRITEENABLE, zwrite);
+        D3DCLIPSTATUS cs = {};
+        oGetClipStatus(d, &cs);
+        g_measuring = false;  // (no recursion into this branch)
+        DrawHudPasses(d, b, draw);
+        g_measuring = true;
+        oSetClipStatus(d, &cs);
+        oSetTransform(d, D3DTRANSFORMSTATE_PROJECTION, const_cast<D3DMATRIX*>(&P0));
+        return hr;
+    }
+    // The cursor sprite: small, centred on the game cursor. Draw it under the Windows cursor.
+    if (b.known && g_projKind == kProjFlat && g_gameCursorU >= 0 && b.x1 - b.x0 < 64 && b.y1 - b.y0 < 64 &&
+        fabsf((b.x0 + b.x1) / 2 - g_gameCursorU * W) < 3 && fabsf((b.y0 + b.y1) / 2 - g_gameCursorV * H) < 3) {
+        D3DVIEWPORT7 full = V;
+        full.dwX = 0, full.dwY = 0, full.dwWidth = g_screenW, full.dwHeight = g_screenH;
+        D3DMATRIX m = RemapProjection(P, V, full, 1, (g_osCursorU - g_gameCursorU) * W, 1, (g_osCursorV - g_gameCursorV) * H);
+        oSetViewport(d, &full);
+        oSetTransform(d, D3DTRANSFORMSTATE_PROJECTION, &m);
+        HRESULT hr = draw();
+        oSetViewport(d, const_cast<D3DVIEWPORT7*>(&V));
+        oSetTransform(d, D3DTRANSFORMSTATE_PROJECTION, const_cast<D3DMATRIX*>(&P0));
+        return hr;
+    }
+    HRESULT hr = D3D_OK;
+    bool changed = false;
+    const bool useBox = b.known && !world;  // (the box was measured without the taller view)
+    // Which passes: the world's; a known 2D box goes to the one block (or the world area)
+    // holding its centre; anything else to the world area above the strip and all blocks.
+    std::vector<const HudPass*> passes;
+    if (overlay3D) {
+        passes.push_back(&g_overlayPass);
+    } else if (world) {
+        for (const HudPass& p : g_worldPasses) passes.push_back(&p);
+    } else if (useBox) {
+        // Centre in a block: every block the box touches (the band's backdrop spans both).
+        float cu = (b.x0 + b.x1) / 2 / W, cv = (b.y0 + b.y1) / 2 / H;
+        bool inBlock = false;
+        for (size_t i = kWorldAreaPasses; i < g_hudPasses.size(); ++i) {
+            const HudPass& p = g_hudPasses[i];
+            if (cu >= p.sx0 && cu < p.sx1 && cv >= p.sy0 && cv < p.sy1) inBlock = true;
+        }
+        if (inBlock) {
+            for (size_t i = kWorldAreaPasses; i < g_hudPasses.size(); ++i) passes.push_back(&g_hudPasses[i]);
+        } else {
+            passes.push_back(g_overlayActive && V.dvMinZ < 0.5f ? &g_overlayPass : &g_hudPasses[1]);
+        }
+    } else {
+        // (The sky is in a thin far slice, ~0.99: it stays with the world.)
+        passes.push_back(g_overlayActive && V.dvMinZ < 0.5f ? &g_overlayPassTop : &g_hudPasses[0]);
+        for (size_t i = kWorldAreaPasses; i < g_hudPasses.size(); ++i) passes.push_back(&g_hudPasses[i]);
+    }
+    for (const HudPass* pp : passes) {
+        const HudPass& p = *pp;
+        float sx0 = p.sx0 * W, sy0 = p.sy0 * H, sx1 = p.sx1 * W, sy1 = p.sy1 * H;
+        // What of this draw can land in the pass: its box (if known) within its viewport.
+        float cx0 = std::max(sx0, (float)V.dwX), cy0 = std::max(sy0, (float)V.dwY);
+        float cx1 = std::min(sx1, (float)(V.dwX + V.dwWidth)), cy1 = std::min(sy1, (float)(V.dwY + V.dwHeight));
+        if (useBox) cx0 = std::max(cx0, b.x0), cy0 = std::max(cy0, b.y0), cx1 = std::min(cx1, b.x1), cy1 = std::min(cy1, b.y1);
+        if (cx1 <= cx0 || cy1 <= cy0) continue;
+        float Ax = (p.dx1 - p.dx0) / (p.sx1 - p.sx0), Bx = p.dx0 * W - Ax * sx0;
+        float Ay = (p.dy1 - p.dy0) / (p.sy1 - p.sy0), By = p.dy0 * H - Ay * sy0;
+        // Clip to where that part ends up (whole pixels).
+        LONG x0 = (LONG)floorf(Ax * cx0 + Bx + 0.5f), x1 = (LONG)floorf(Ax * cx1 + Bx + 0.5f);
+        LONG y0 = (LONG)floorf(Ay * cy0 + By + 0.5f), y1 = (LONG)floorf(Ay * cy1 + By + 0.5f);
+        x0 = std::max(0L, x0), y0 = std::max(0L, y0), x1 = std::min((LONG)g_screenW, x1), y1 = std::min((LONG)g_screenH, y1);
+        if (x1 <= x0 || y1 <= y0) continue;
+        D3DVIEWPORT7 vn = V;
+        vn.dwX = x0, vn.dwY = y0, vn.dwWidth = x1 - x0, vn.dwHeight = y1 - y0;
+        D3DMATRIX m = RemapProjection(P, V, vn, Ax, Bx, Ay, By);
+        oSetViewport(d, &vn);
+        oSetTransform(d, D3DTRANSFORMSTATE_PROJECTION, &m);
+        changed = true;
+        HRESULT r = draw();
+        if (FAILED(r)) hr = r;
+    }
+    if (changed) {
+        oSetViewport(d, const_cast<D3DVIEWPORT7*>(&V));
+        oSetTransform(d, D3DTRANSFORMSTATE_PROJECTION, const_cast<D3DMATRIX*>(&P0));
+    }
+    return hr;
+}
+
+BYTE* g_curStageCamera = nullptr;              // the stage camera whose setup is running
+bool g_widenNear = true;                      // widen the near world stage (FCFIX_WIDEN_NEAR=0: old behaviour)
+std::map<BYTE*, float> g_stageMinZ, g_stageMaxZ;
+
+// HUD 3D panels (pause frame, slide-in panels) are drawn with an identity view, world objects
+// with the camera's.
+bool IdentityView() {
+    // Compare values, not bytes: the game's identity has -0.0 entries.
+    const float* m = &g_lastView._11;
+    for (int i = 0; i < 16; ++i)
+        if (fabsf(m[i] - (i % 5 == 0 ? 1.0f : 0.0f)) > 1e-5f) return false;
+    return true;
+}
 
 HRESULT WINAPI hSetTransform(IDirect3DDevice7* dev, D3DTRANSFORMSTATETYPE state, LPD3DMATRIX m) {
     D3DMATRIX wide;
+    if (m && state == D3DTRANSFORMSTATE_PROJECTION) {
+        bool perspective = m->_34 != 0.0f && m->_44 == 0.0f;
+        g_projKind = !perspective ? kProjFlat : g_inWideCamera ? kProjWorld : kProjHud3D;
+        if (g_projKind == kProjWorld) g_worldSeen = true;
+        if (perspective) {
+            static std::set<std::string> seenProj;
+            char key[160];
+            snprintf(key, sizeof(key), "%s %.4f %.4f %.4f %.4f %.4f %.4f", g_inWideCamera ? "world" : "other", m->_11, m->_22,
+                     m->_31, m->_32, m->_33, m->_43);
+            if (seenProj.size() < 30 && seenProj.insert(key).second)
+                Log("perspective projection (%s): _11 %.4f _22 %.4f _31 %.4f _32 %.4f _33 %.4f _43 %.4f, from %p",
+                    g_inWideCamera ? "world camera" : "other", m->_11, m->_22, m->_31, m->_32, m->_33, m->_43, _ReturnAddress());
+        }
+        g_devProj = *m;  // replaced below when we change it
+    }
     if (m && state == D3DTRANSFORMSTATE_PROJECTION && g_wideScale != 1.0f) {
         bool perspective = m->_34 != 0.0f && m->_44 == 0.0f;
         bool ortho = m->_34 == 0.0f && m->_44 == 1.0f;
         wide = *m;
         const char* what = nullptr;
         if (perspective && g_inWideCamera) {
-            // Engine already used the widened FOV for x; undo the matching loss in y.
-            wide._22 /= g_wideScale;
-            wide._12 /= g_wideScale;
-            wide._32 /= g_wideScale;
+            // Engine already used the widened FOV for x; undo the matching loss in y. (The
+            // compact HUD's taller world view is applied per draw, in DrawHudPasses.)
+            const float vy = g_wideScale;
+            wide._22 /= vy;
+            wide._12 /= vy;
+            wide._32 /= vy;
             what = "3D camera, y restored";
         } else if (perspective && g_wideHud) {
             // A 3D view we didn't widen (the HUD's 3D panels): with a centred HUD, squeeze it
@@ -213,6 +509,7 @@ HRESULT WINAPI hSetTransform(IDirect3DDevice7* dev, D3DTRANSFORMSTATETYPE state,
             what = "2D, x squeezed";
         }
         if (what) {
+            g_devProj = wide;
             HRESULT hr = oSetTransform(dev, state, &wide);
             if (memcmp(m, &g_lastProj, sizeof(*m)) != 0 && Budget("proj", 40))
                 Log("SetTransform PROJECTION (%s) _11 %.4f->%.4f _22 %.4f->%.4f", what, m->_11, wide._11, m->_22, wide._22);
@@ -229,7 +526,13 @@ HRESULT WINAPI hSetTransform(IDirect3DDevice7* dev, D3DTRANSFORMSTATETYPE state,
                 if (m->_22 != 0) Log("  -> x/y scale ratio %.4f (4:3 view = 0.75)", m->_11 / m->_22);
             }
             g_lastProj = *m;
-        } else if (Budget(state == D3DTRANSFORMSTATE_VIEW ? "view" : state == D3DTRANSFORMSTATE_WORLD ? "world" : "xform", 3)) {
+        }
+        if (state == D3DTRANSFORMSTATE_WORLD) g_lastWorld = *m;
+        if (state == D3DTRANSFORMSTATE_VIEW) {
+            g_lastView = *m;
+        }
+        if (state != D3DTRANSFORMSTATE_PROJECTION &&
+            Budget(state == D3DTRANSFORMSTATE_VIEW ? "view" : state == D3DTRANSFORMSTATE_WORLD ? "world" : "xform", 3)) {
             Log("SetTransform state=%d  diag %.3f %.3f %.3f %.3f", (int)state, m->_11, m->_22, m->_33, m->_44);
         }
     }
@@ -237,11 +540,17 @@ HRESULT WINAPI hSetTransform(IDirect3DDevice7* dev, D3DTRANSFORMSTATETYPE state,
 }
 
 // Which depth slice each stage camera renders into (learned from its SetViewport call).
-BYTE* g_curStageCamera = nullptr;
-std::map<BYTE*, float> g_stageMinZ;
+// (g_curStageCamera and g_stageIdentityView are declared above hSetTransform)
+
+// The world stages (far and near) own thick depth slices; the HUD's 3D panels thin ones.
+bool IsThickSlice(float minZ, float maxZ) { return maxZ - minZ > 0.1f; }
+bool IsWorldStage(BYTE* camera) {
+    auto lo = g_stageMinZ.find(camera), hi = g_stageMaxZ.find(camera);
+    return lo != g_stageMinZ.end() && hi != g_stageMaxZ.end() && IsThickSlice(lo->second, hi->second);
+}
 
 HRESULT WINAPI hSetViewport(IDirect3DDevice7* dev, LPD3DVIEWPORT7 vp) {
-    if (vp && g_curStageCamera) g_stageMinZ[g_curStageCamera] = vp->dvMinZ;
+    if (vp && g_curStageCamera) g_stageMinZ[g_curStageCamera] = vp->dvMinZ, g_stageMaxZ[g_curStageCamera] = vp->dvMaxZ;
     if (vp && memcmp(vp, &g_lastVp, sizeof(*vp)) != 0) {
         if (Budget("vp", 40))
             Log("SetViewport x=%lu y=%lu w=%lu h=%lu z=%.2f..%.2f", vp->dwX, vp->dwY, vp->dwWidth, vp->dwHeight, vp->dvMinZ, vp->dvMaxZ);
@@ -255,33 +564,238 @@ HRESULT WINAPI hEndScene(IDirect3DDevice7* dev) {
     return oEndScene(dev);
 }
 
+void LogDrawCall(const char* kind, DWORD fvf, const BYTE* verts, DWORD count, DWORD prims);
+IDirect3DDevice7* g_logDev = nullptr;  // the device the draw log reads state from
+void LogDrawVB(const char* kind, LPDIRECT3DVERTEXBUFFER7 vb, DWORD start, DWORD n, DWORD prims);
+DWORD PrimCount(D3DPRIMITIVETYPE t, DWORD n);
+Box BoxOf(DWORD fvf, const BYTE* verts, DWORD count);
+Box BoxOfVB(LPDIRECT3DVERTEXBUFFER7 vb, DWORD start, DWORD n);
+
+// Mission frame with the compact HUD: every draw goes through the layout passes.
+// FCFIX_TEST_PASSES (bisecting): 0 = none, 1 = not for world draws.
+int g_testPasses = 2;
+unsigned g_clipDraws[3];  // draws by projection kind since the last SetClipStatus (diagnostics)
+// The game measures each unit part's screen box for hover and picking by drawing it between
+// SetClipStatus and GetClipStatus (clip-status extents). Those draws must stay untouched.
+bool g_measuring = false;
+bool UseHudPasses() {
+    ++g_clipDraws[g_projKind];
+    if (!g_missionMode || !CompactHudActive() || g_testPasses == 0) return false;
+    return g_testPasses > 1 || g_projKind != kProjWorld;
+}
+
 HRESULT WINAPI hDrawPrimitive(IDirect3DDevice7* d, D3DPRIMITIVETYPE t, DWORD fvf, LPVOID v, DWORD n, DWORD f) {
     CountDraw(0, fvf, n);
+    if (g_drawLogActive) g_logDev = d, LogDrawCall("DP", fvf, static_cast<const BYTE*>(v), n, PrimCount(t, n));
+    if (UseHudPasses())
+        return DrawHudPasses(d, BoxOf(fvf, static_cast<const BYTE*>(v), n), [&] { return oDrawPrimitive(d, t, fvf, v, n, f); });
     return oDrawPrimitive(d, t, fvf, v, n, f);
 }
 HRESULT WINAPI hDrawIndexedPrimitive(IDirect3DDevice7* d, D3DPRIMITIVETYPE t, DWORD fvf, LPVOID v, DWORD n, LPWORD i, DWORD ni, DWORD f) {
     CountDraw(1, fvf, n);
+    if (g_drawLogActive) g_logDev = d, LogDrawCall("DIP", fvf, static_cast<const BYTE*>(v), n, ni / 3);
+    if (UseHudPasses())
+        return DrawHudPasses(d, BoxOf(fvf, static_cast<const BYTE*>(v), n), [&] { return oDrawIndexedPrimitive(d, t, fvf, v, n, i, ni, f); });
     return oDrawIndexedPrimitive(d, t, fvf, v, n, i, ni, f);
 }
 HRESULT WINAPI hDrawPrimitiveStrided(IDirect3DDevice7* d, D3DPRIMITIVETYPE t, DWORD fvf, LPD3DDRAWPRIMITIVESTRIDEDDATA s, DWORD n, DWORD f) {
     CountDraw(2, fvf, n);
+    if (UseHudPasses()) return DrawHudPasses(d, Box{0, 0, 0, 0, false}, [&] { return oDrawPrimitiveStrided(d, t, fvf, s, n, f); });
     return oDrawPrimitiveStrided(d, t, fvf, s, n, f);
 }
 HRESULT WINAPI hDrawIndexedPrimitiveStrided(IDirect3DDevice7* d, D3DPRIMITIVETYPE t, DWORD fvf, LPD3DDRAWPRIMITIVESTRIDEDDATA s, DWORD n, LPWORD i, DWORD ni, DWORD f) {
     CountDraw(3, fvf, n);
+    if (UseHudPasses())
+        return DrawHudPasses(d, Box{0, 0, 0, 0, false}, [&] { return oDrawIndexedPrimitiveStrided(d, t, fvf, s, n, i, ni, f); });
     return oDrawIndexedPrimitiveStrided(d, t, fvf, s, n, i, ni, f);
 }
+// ---- Unexplored terrain ([Display] RevealTerrain, FCFIX_REVEAL_TERRAIN) ----
+// The game darkens terrain nobody has explored to pure black, two ways:
+//  - near terrain chunks (no vertex colours) lit with an all-black material;
+//  - terrain with vertex colours (lit with the vertex colour as diffuse AND ambient
+//    material) whose colours are black there.
+// fcfix lets the scene's ambient light reach both: the ambient material comes from the
+// material instead (ambient x 2*RevealTerrain; 0.5 = what fully seen terrain gets), so
+// unexplored land shows, ambient-lit only, while seen terrain looks as before (the sun
+// part still follows the vertex colours). Units and fog-of-war rules stay the game's.
+float g_revealTerrain = 0.5f;
+using SetTexture_t = HRESULT(WINAPI*)(IDirect3DDevice7*, DWORD, LPDIRECTDRAWSURFACE7);
+extern SetTexture_t oSetTexture;
+HRESULT RawSetTexture(IDirect3DDevice7* d, DWORD stage, IDirectDrawSurface7* t) {
+    return oSetTexture ? oSetTexture(d, stage, t) : d->SetTexture(stage, t);  // no replacement lookup
+}
+// Far unexplored chunks are drawn untextured; they get the ground texture that the seen
+// terrain uses most (vertices drawn, this frame so far, else the last frame that had any).
+// Whatever texture happened to be bound was often a unit's or a track mark's.
+struct TerrainVote { IDirectDrawSurface7* tex; unsigned weight; };
+TerrainVote g_terrainVotes[8];
+int g_terrainVoteCount = 0;
+unsigned g_terrainVoteFrame = 0;
+IDirectDrawSurface7* g_groundTex = nullptr;  // AddRef'd: winner of the last finished frame
+IDirectDrawSurface7* LeadingVote() {
+    IDirectDrawSurface7* best = nullptr;
+    unsigned w = 0;
+    for (int i = 0; i < g_terrainVoteCount; ++i)
+        if (g_terrainVotes[i].weight > w) best = g_terrainVotes[i].tex, w = g_terrainVotes[i].weight;
+    return best;
+}
+void StartTerrainVoteFrame() {
+    if (g_terrainVoteFrame == g_frames) return;
+    if (IDirectDrawSurface7* best = LeadingVote(); best && best != g_groundTex) {
+        best->AddRef();
+        if (g_groundTex) g_groundTex->Release();
+        g_groundTex = best;
+    }
+    g_terrainVoteCount = 0;
+    g_terrainVoteFrame = g_frames;
+}
+void VoteTerrainTexture(IDirectDrawSurface7* t, unsigned weight) {
+    StartTerrainVoteFrame();
+    for (int i = 0; i < g_terrainVoteCount; ++i)
+        if (g_terrainVotes[i].tex == t) { g_terrainVotes[i].weight += weight; return; }
+    if (g_terrainVoteCount < 8) g_terrainVotes[g_terrainVoteCount++] = {t, weight};
+}
+IDirectDrawSurface7* GroundTexture() {
+    StartTerrainVoteFrame();
+    IDirectDrawSurface7* t = LeadingVote();
+    return t ? t : g_groundTex;
+}
+struct RevealTerrainScope {
+    IDirect3DDevice7* d = nullptr;
+    D3DMATERIAL7 saved = {};
+    DWORD savedAmbSrc = 0, savedOp = 0, savedArg1 = 0, savedArg2 = 0;
+    bool restoreAmbSrc = false, restoreOp = false;
+    IDirectDrawSurface7* savedTex = nullptr;  // AddRef'd by GetTexture
+    bool restoreTex = false;
+    RevealTerrainScope(IDirect3DDevice7* dev, DWORD fvf, DWORD verts) {
+        if (g_revealTerrain <= 0 || g_projKind != kProjWorld || !(fvf & D3DFVF_NORMAL)) return;
+        DWORD lighting = 0, diffSrc = 0, ambSrc = 0;
+        dev->GetRenderState(D3DRENDERSTATE_LIGHTING, &lighting);
+        if (!lighting) return;
+        dev->GetRenderState(D3DRENDERSTATE_DIFFUSEMATERIALSOURCE, &diffSrc);
+        dev->GetRenderState(D3DRENDERSTATE_AMBIENTMATERIALSOURCE, &ambSrc);
+        D3DMATERIAL7 m;
+        if (FAILED(dev->GetMaterial(&m))) return;
+        const float amb = 2 * g_revealTerrain;
+        static int logged = 0;
+        if (!(fvf & D3DFVF_DIFFUSE)) {
+            // Unexplored near chunk: black material.
+            if (diffSrc != D3DMCS_MATERIAL) return;
+            const float sum = m.diffuse.r + m.diffuse.g + m.diffuse.b + m.ambient.r + m.ambient.g + m.ambient.b + m.emissive.r +
+                              m.emissive.g + m.emissive.b;
+            if (sum > 1e-4f) return;
+            saved = m;
+            m.ambient.r = m.ambient.g = m.ambient.b = amb;
+            m.ambient.a = 1.0f;
+            if (SUCCEEDED(dev->SetMaterial(&m))) d = dev;
+            if (!(logged & 1)) logged |= 1, Log("Reveal terrain: unexplored chunks lit by ambient x %.2f", amb);
+            // Far unexplored chunks are drawn with texturing off (flat colour). They have
+            // texture coordinates: texture them with the seen terrain's main ground texture.
+            DWORD op = 0;
+            dev->GetTextureStageState(0, D3DTSS_COLOROP, &op);
+            IDirectDrawSurface7* ground = nullptr;
+            if (d && op == D3DTOP_DISABLE && D3DFVF_TEXCOUNT_MASK & fvf && (ground = GroundTexture()) != nullptr) {
+                dev->GetTexture(0, &savedTex);
+                if (savedTex != ground) RawSetTexture(dev, 0, ground), restoreTex = true;
+                dev->GetTextureStageState(0, D3DTSS_COLORARG1, &savedArg1);
+                dev->GetTextureStageState(0, D3DTSS_COLORARG2, &savedArg2);
+                savedOp = op, restoreOp = true;
+                dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+                dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+                dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+                if (!(logged & 4)) logged |= 4, Log("Reveal terrain: untextured unexplored chunks textured");
+            }
+        } else {
+            // Vertex-coloured terrain: ambient from the material, not the (black) colours.
+            if (diffSrc != D3DMCS_COLOR1 || ambSrc != D3DMCS_COLOR1) return;
+            DWORD op = 0;
+            dev->GetTextureStageState(0, D3DTSS_COLOROP, &op);
+            IDirectDrawSurface7* tex = nullptr;
+            if (op != D3DTOP_DISABLE && D3DFVF_TEXCOUNT_MASK & fvf && SUCCEEDED(dev->GetTexture(0, &tex)) && tex) {
+                VoteTerrainTexture(tex, verts);
+                tex->Release();
+            }
+            saved = m;
+            m.ambient.r = m.ambient.g = m.ambient.b = amb;
+            m.ambient.a = 1.0f;
+            if (FAILED(dev->SetMaterial(&m))) return;
+            d = dev;
+            savedAmbSrc = ambSrc, restoreAmbSrc = true;
+            dev->SetRenderState(D3DRENDERSTATE_AMBIENTMATERIALSOURCE, D3DMCS_MATERIAL);
+            if (!(logged & 2)) logged |= 2, Log("Reveal terrain: vertex-coloured terrain gets ambient x %.2f", amb);
+        }
+    }
+    ~RevealTerrainScope() {
+        if (restoreTex) RawSetTexture(d, 0, savedTex);
+        if (savedTex) savedTex->Release();
+        if (!d) return;
+        d->SetMaterial(&saved);
+        if (restoreAmbSrc) d->SetRenderState(D3DRENDERSTATE_AMBIENTMATERIALSOURCE, savedAmbSrc);
+        if (restoreOp) {
+            d->SetTextureStageState(0, D3DTSS_COLOROP, savedOp);
+            d->SetTextureStageState(0, D3DTSS_COLORARG1, savedArg1);
+            d->SetTextureStageState(0, D3DTSS_COLORARG2, savedArg2);
+        }
+    }
+};
+
 HRESULT WINAPI hDrawPrimitiveVB(IDirect3DDevice7* d, D3DPRIMITIVETYPE t, LPDIRECT3DVERTEXBUFFER7 vb, DWORD start, DWORD n, DWORD f) {
     D3DVERTEXBUFFERDESC desc = {sizeof(desc)};
     if (vb) vb->GetVertexBufferDesc(&desc);
     CountDraw(4, desc.dwFVF, n);
+    RevealTerrainScope reveal(d, desc.dwFVF, n);
+    if (g_drawLogActive) g_logDev = d, LogDrawVB("DPVB", vb, start, n, PrimCount(t, n));
+    if (UseHudPasses()) return DrawHudPasses(d, BoxOfVB(vb, start, n), [&] { return oDrawPrimitiveVB(d, t, vb, start, n, f); });
     return oDrawPrimitiveVB(d, t, vb, start, n, f);
 }
 HRESULT WINAPI hDrawIndexedPrimitiveVB(IDirect3DDevice7* d, D3DPRIMITIVETYPE t, LPDIRECT3DVERTEXBUFFER7 vb, DWORD start, DWORD n, LPWORD i, DWORD ni, DWORD f) {
     D3DVERTEXBUFFERDESC desc = {sizeof(desc)};
     if (vb) vb->GetVertexBufferDesc(&desc);
     CountDraw(5, desc.dwFVF, n);
+    RevealTerrainScope reveal(d, desc.dwFVF, n);
+    if (g_drawLogActive) g_logDev = d, LogDrawVB("DIPVB", vb, start, n, ni / 3);
+    if (UseHudPasses())
+        return DrawHudPasses(d, BoxOfVB(vb, start, n), [&] { return oDrawIndexedPrimitiveVB(d, t, vb, start, n, i, ni, f); });
     return oDrawIndexedPrimitiveVB(d, t, vb, start, n, i, ni, f);
+}
+
+// Diagnostics: which device state the game reads back (counted, callers logged once).
+using GetTransform_t = HRESULT(WINAPI*)(IDirect3DDevice7*, D3DTRANSFORMSTATETYPE, LPD3DMATRIX);
+using GetViewport_t = HRESULT(WINAPI*)(IDirect3DDevice7*, LPD3DVIEWPORT7);
+using SphereVis_t = HRESULT(WINAPI*)(IDirect3DDevice7*, LPD3DVECTOR, LPD3DVALUE, DWORD, DWORD, LPDWORD);
+GetTransform_t oGetTransform;
+GetViewport_t oGetViewport;
+SphereVis_t oSphereVis;
+void NoteQuery(const char* what, void* ret) {
+    static std::set<std::pair<std::string, void*>> seen;
+    if (seen.size() < 40 && seen.insert({what, ret}).second) Log("device query: %s from %p", what, ret);
+}
+HRESULT WINAPI hGetTransform(IDirect3DDevice7* d, D3DTRANSFORMSTATETYPE s, LPD3DMATRIX m) {
+    NoteQuery(s == D3DTRANSFORMSTATE_PROJECTION ? "GetTransform(PROJECTION)" : "GetTransform(other)", _ReturnAddress());
+    return oGetTransform(d, s, m);
+}
+HRESULT WINAPI hGetViewport(IDirect3DDevice7* d, LPD3DVIEWPORT7 v) {
+    NoteQuery("GetViewport", _ReturnAddress());
+    return oGetViewport(d, v);
+}
+HRESULT WINAPI hSetClipStatus(IDirect3DDevice7* d, LPD3DCLIPSTATUS c) {
+    NoteQuery("SetClipStatus", _ReturnAddress());
+    memset(g_clipDraws, 0, sizeof(g_clipDraws));
+    g_measuring = true;
+    return oSetClipStatus(d, c);
+}
+HRESULT WINAPI hGetClipStatus(IDirect3DDevice7* d, LPD3DCLIPSTATUS c) {
+    NoteQuery("GetClipStatus", _ReturnAddress());
+    g_measuring = false;
+    HRESULT hr = oGetClipStatus(d, c);
+    if (c && Budget("clipstatus", 30))
+        Log("GetClipStatus: flags 0x%lx x %.1f..%.1f y %.1f..%.1f after %u flat / %u world / %u hud3d draws (missionMode %d)",
+            c->dwFlags, c->minx, c->maxx, c->miny, c->maxy, g_clipDraws[0], g_clipDraws[1], g_clipDraws[2], g_missionMode);
+    return hr;
+}
+HRESULT WINAPI hSphereVis(IDirect3DDevice7* d, LPD3DVECTOR c, LPD3DVALUE r, DWORD n, DWORD f, LPDWORD res) {
+    NoteQuery("ComputeSphereVisibility", _ReturnAddress());
+    return oSphereVis(d, c, r, n, f, res);
 }
 
 void HookDeviceActivity(IDirect3DDevice7* dev);  // below, with the surface hooks
@@ -290,7 +804,12 @@ void HookDevice(IDirect3DDevice7* dev) {
     HookDeviceActivity(dev);
     HookVtable(dev, 6, hEndScene, oEndScene);
     HookVtable(dev, 11, hSetTransform, oSetTransform);
+    HookVtable(dev, 12, hGetTransform, oGetTransform);
     HookVtable(dev, 13, hSetViewport, oSetViewport);
+    HookVtable(dev, 15, hGetViewport, oGetViewport);
+    HookVtable(dev, 27, hSetClipStatus, oSetClipStatus);
+    HookVtable(dev, 28, hGetClipStatus, oGetClipStatus);
+    HookVtable(dev, 33, hSphereVis, oSphereVis);
     HookVtable(dev, 25, hDrawPrimitive, oDrawPrimitive);
     HookVtable(dev, 26, hDrawIndexedPrimitive, oDrawIndexedPrimitive);
     HookVtable(dev, 29, hDrawPrimitiveStrided, oDrawPrimitiveStrided);
@@ -324,7 +843,13 @@ double g_frameMsSum, g_frameMsMax;
 unsigned g_frameCount;
 std::vector<float> g_frameMs;
 
+// Camera smoothness diagnostics: frames in which the game moved its camera (copied the master
+// camera into the stages). The camera itself is NOT in the view matrix (that stays fixed).
+bool g_cameraCopiedThisFrame = false;
+unsigned g_cameraCopyFrames = 0;
+
 void NoteFrame() {
+    if (g_cameraCopiedThisFrame) ++g_cameraCopyFrames, g_cameraCopiedThisFrame = false;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     if (!g_qpcFreq.QuadPart) QueryPerformanceFrequency(&g_qpcFreq);
@@ -343,8 +868,9 @@ void ReportFrameTimes() {
     std::vector<float> v = g_frameMs;
     std::sort(v.begin(), v.end());
     float p99 = v[std::min(v.size() - 1, (size_t)(v.size() * 0.99))];
-    Log("frames (3s): %u, avg %.1f fps (%.2f ms), 99%% under %.2f ms, worst %.2f ms", g_frameCount,
-        1000.0 * g_frameCount / g_frameMsSum, g_frameMsSum / g_frameCount, p99, g_frameMsMax);
+    Log("frames (3s): %u, avg %.1f fps (%.2f ms), 99%% under %.2f ms, worst %.2f ms; camera moved in %u",
+        g_frameCount, 1000.0 * g_frameCount / g_frameMsSum, g_frameMsSum / g_frameCount, p99, g_frameMsMax, g_cameraCopyFrames);
+    g_cameraCopyFrames = 0;
     g_frameMsSum = g_frameMsMax = 0;
     g_frameCount = 0;
     g_frameMs.clear();
@@ -391,6 +917,8 @@ BYTE Channel(DWORD px, DWORD mask) {
     return (BYTE)(bits >= 8 ? v >> (bits - 8) : (v * 255) / ((1u << bits) - 1));
 }
 
+bool WriteBmp24(const wchar_t* path, DWORD w, DWORD h, const std::vector<BYTE>& pixels);
+
 void SaveBackBuffer(IDirectDrawSurface7* primary, unsigned frame) {
     DDSCAPS2 caps = {};
     caps.dwCaps = DDSCAPS_BACKBUFFER;
@@ -425,6 +953,11 @@ void SaveBackBuffer(IDirectDrawSurface7* primary, unsigned frame) {
 
     wchar_t path[MAX_PATH];
     swprintf(path, MAX_PATH, L"%sfcfix_shot_%u.bmp", g_dir, frame);
+    if (WriteBmp24(path, w, h, pixels)) Log("screenshot frame %u: saved %lux%lu (%lu bpp)", frame, w, h, bpp);
+}
+
+// Writes bottom-up 24-bit rows ((w * 3 + 3) & ~3 bytes each) as a .bmp file.
+bool WriteBmp24(const wchar_t* path, DWORD w, DWORD h, const std::vector<BYTE>& pixels) {
     BITMAPFILEHEADER fh = {};
     BITMAPINFOHEADER ih = {sizeof(ih)};
     ih.biWidth = (LONG)w;
@@ -440,8 +973,9 @@ void SaveBackBuffer(IDirectDrawSurface7* primary, unsigned frame) {
         fwrite(&ih, sizeof(ih), 1, f);
         fwrite(pixels.data(), 1, pixels.size(), f);
         fclose(f);
-        Log("screenshot frame %u: saved %lux%lu (%lu bpp)", frame, w, h, bpp);
+        return true;
     }
+    return false;
 }
 
 bool g_clearNextScene = true;  // set by Flip: the next BeginScene starts a new frame
@@ -452,6 +986,30 @@ HRESULT WINAPI hFlip(IDirectDrawSurface7* s, LPDIRECTDRAWSURFACE7 o, DWORD f) {
     InterlockedIncrement(&g_flips);
     NoteFrame();
     g_clearNextScene = true;
+    // Mission layout while the world and the mission HUD are drawn; back to the menu layout
+    // after a few frames without them (no flicker on a frame that skips the HUD).
+    static int framesWithoutHud = 0;
+    bool mission = g_worldSeen && g_hudSeen;
+    framesWithoutHud = mission ? 0 : framesWithoutHud + 1;
+    bool want = mission || (g_missionMode && framesWithoutHud < 10);
+    if (g_missionMode != want) {
+        g_missionMode = want;
+        if (CompactHudActive()) Log("Compact HUD: %s layout", g_missionMode ? "mission" : "menu");
+    }
+    g_worldSeen = false;
+    g_hudSeen = false;
+    if (g_overlayActive && !g_overlaySeen && Budget("overlay", 20)) Log("Compact HUD: overlay panel gone");
+    g_overlayActive = g_overlaySeen;
+    g_overlaySeen = false;
+    if (CompactHudActive()) g_wideHud = !g_missionMode;  // menus: centred 4:3
+    if (g_drawLogActive) {
+        g_drawLogActive = false;
+        Log("drawlog: frame end (%u draws)", g_drawLogIndex);
+    } else if (InterlockedExchange(&g_drawLogRequest, 0)) {
+        g_drawLogActive = true;
+        g_drawLogIndex = 0;
+        Log("drawlog: next frame");
+    }
     ReportActivity();
     if (!g_shotFrames.empty() && g_shotFrames.count(g_frames)) {
         g_shotFrames.erase(g_frames);
@@ -481,6 +1039,14 @@ HRESULT WINAPI hBeginScene(IDirect3DDevice7* d) {
     InterlockedIncrement(&g_scenes);
     ReportActivity();
     HRESULT hr = oBeginScene(d);
+    if (SUCCEEDED(hr) && g_clearNextScene) {
+        IDirectDrawSurface7* rt = nullptr;
+        if (SUCCEEDED(d->GetRenderTarget(&rt)) && rt) {
+            DDSURFACEDESC2 sd = {sizeof(sd)};
+            if (SUCCEEDED(rt->GetSurfaceDesc(&sd)) && sd.dwWidth && sd.dwHeight) g_screenW = sd.dwWidth, g_screenH = sd.dwHeight;
+            rt->Release();
+        }
+    }
     // With the 2D layer squeezed into the middle, the game's full-screen menus no longer
     // cover the sides, and it never clears them itself. Clear once per frame.
     if (SUCCEEDED(hr) && g_clearNextScene && g_wideScale != 1.0f && g_wideHud) {
@@ -503,13 +1069,13 @@ HRESULT WINAPI hBeginScene(IDirect3DDevice7* d) {
 bool g_texDump = false, g_texReplace = true;
 std::wstring g_texDir;                                         // ...\textures\ (with slash)
 std::map<IDirectDrawSurface7*, unsigned long long> g_texHash;  // card texture -> content hash
+IDirectDrawSurface7* g_curTex0 = nullptr;                      // texture bound to stage 0
 std::map<unsigned long long, std::wstring> g_texFiles;         // hash -> replacement file
 std::map<unsigned long long, IDirectDrawSurface7*> g_texMade;  // hash -> replacement (nullptr = failed)
 std::set<unsigned long long> g_texDumped;
 IWICImagingFactory* g_wic;
 
 using Load_t = HRESULT(WINAPI*)(IDirect3DDevice7*, LPDIRECTDRAWSURFACE7, LPPOINT, LPDIRECTDRAWSURFACE7, LPRECT, DWORD);
-using SetTexture_t = HRESULT(WINAPI*)(IDirect3DDevice7*, DWORD, LPDIRECTDRAWSURFACE7);
 Load_t oLoad;
 SetTexture_t oSetTexture;
 
@@ -689,7 +1255,7 @@ void ScanTextureFolder() {
 HRESULT WINAPI hLoad(IDirect3DDevice7* d, LPDIRECTDRAWSURFACE7 dst, LPPOINT pt, LPDIRECTDRAWSURFACE7 src, LPRECT r, DWORD flags) {
     HRESULT hr = oLoad(d, dst, pt, src, r, flags);
     InterlockedIncrement(&g_texLoads);
-    if (FAILED(hr) || !dst || !src || !(g_texDump || !g_texFiles.empty())) return hr;
+    if (FAILED(hr) || !dst || !src || !(g_texDump || !g_texFiles.empty() || CompactHudActive())) return hr;
     if ((pt && (pt->x || pt->y)) || r) {
         if (Budget("tex-partial", 10)) Log("Textures: partial Load (point %p rect %p) - not tracked", pt, r);
         g_texHash.erase(dst);
@@ -724,6 +1290,11 @@ HRESULT WINAPI hLoad(IDirect3DDevice7* d, LPDIRECTDRAWSURFACE7 dst, LPPOINT pt, 
 }
 
 HRESULT WINAPI hSetTexture(IDirect3DDevice7* d, DWORD stage, LPDIRECTDRAWSURFACE7 tex) {
+    if (stage == 0) g_curTex0 = tex;
+    if (tex && stage == 0 && CompactHudActive()) {
+        auto h = g_texHash.find(tex);
+        if (h != g_texHash.end() && IsHudPanelTexture(h->second)) g_hudSeen = true;
+    }
     if (tex && !g_texFiles.empty()) {
         auto h = g_texHash.find(tex);
         if (h != g_texHash.end()) {
@@ -748,14 +1319,195 @@ HRESULT WINAPI hSetTexture(IDirect3DDevice7* d, DWORD stage, LPDIRECTDRAWSURFACE
     return oSetTexture(d, stage, tex);
 }
 
+// ---- frame map ("drawlog" test step) ----
+// Logs each draw of one frame: primitive count, layer (2D/3D), depth slice, the box it
+// covers on the game's 640x480 screen (vertices through the game's own world, view and
+// projection matrices) and its texture's content hash (= the texture dump file name).
+DWORD FvfStride(DWORD fvf) {
+    DWORD s = 0;
+    switch (fvf & D3DFVF_POSITION_MASK) {
+        case D3DFVF_XYZ: s = 12; break;
+        case D3DFVF_XYZRHW: s = 16; break;
+        case D3DFVF_XYZB1: s = 16; break;
+        case D3DFVF_XYZB2: s = 20; break;
+        case D3DFVF_XYZB3: s = 24; break;
+        case D3DFVF_XYZB4: s = 28; break;
+        case D3DFVF_XYZB5: s = 32; break;
+    }
+    if (fvf & D3DFVF_NORMAL) s += 12;
+    if (fvf & D3DFVF_RESERVED1) s += 4;
+    if (fvf & D3DFVF_DIFFUSE) s += 4;
+    if (fvf & D3DFVF_SPECULAR) s += 4;
+    DWORD tc = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+    for (DWORD i = 0; i < tc; ++i) {
+        DWORD fmt = (fvf >> (16 + i * 2)) & 3;  // 0 = 2 floats, 1 = 3, 2 = 4, 3 = 1
+        s += fmt == 0 ? 8 : fmt == 1 ? 12 : fmt == 2 ? 16 : 4;
+    }
+    return s;
+}
+
+D3DMATRIX MatMul(const D3DMATRIX& a, const D3DMATRIX& b) {
+    D3DMATRIX r;
+    auto A = reinterpret_cast<const float(*)[4]>(&a);
+    auto B = reinterpret_cast<const float(*)[4]>(&b);
+    auto R = reinterpret_cast<float(*)[4]>(&r);
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) {
+            float s = 0;
+            for (int k = 0; k < 4; ++k) s += A[i][k] * B[k][j];
+            R[i][j] = s;
+        }
+    return r;
+}
+
+// The screen box (game pixels) a draw covers, through the game's own matrices and viewport.
+// Unknown when the vertices can't be read or some are behind the camera.
+Box BoxOf(DWORD fvf, const BYTE* verts, DWORD count) {
+    Box b = {1e9f, 1e9f, -1e9f, -1e9f, false};
+    DWORD stride = FvfStride(fvf);
+    if (!verts || !stride || !count) return b;
+    bool rhw = (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW;
+    D3DMATRIX wvp = MatMul(MatMul(g_lastWorld, g_lastView), g_lastProj);
+    for (DWORD i = 0; i < count; ++i) {
+        const float* p = reinterpret_cast<const float*>(verts + i * stride);
+        float sx = p[0], sy = p[1];
+        if (!rhw) {
+            float cx = p[0] * wvp._11 + p[1] * wvp._21 + p[2] * wvp._31 + wvp._41;
+            float cy = p[0] * wvp._12 + p[1] * wvp._22 + p[2] * wvp._32 + wvp._42;
+            float cw = p[0] * wvp._14 + p[1] * wvp._24 + p[2] * wvp._34 + wvp._44;
+            if (cw <= 1e-6f) return b;  // unknown
+            sx = g_lastVp.dwX + (cx / cw + 1) * 0.5f * g_lastVp.dwWidth;
+            sy = g_lastVp.dwY + (1 - cy / cw) * 0.5f * g_lastVp.dwHeight;
+        }
+        b.x0 = std::min(b.x0, sx), b.x1 = std::max(b.x1, sx), b.y0 = std::min(b.y0, sy), b.y1 = std::max(b.y1, sy);
+    }
+    // A line has no width (or height): give every box a 2-pixel margin so it survives the
+    // pass clipping (the drag-select rectangle is four such lines).
+    b.x0 -= 2, b.y0 -= 2, b.x1 += 2, b.y1 += 2;
+    b.known = true;
+    return b;
+}
+
+Box BoxOfVB(LPDIRECT3DVERTEXBUFFER7 vb, DWORD start, DWORD n) {
+    Box b = {0, 0, 0, 0, false};
+    if (!vb) return b;
+    D3DVERTEXBUFFERDESC desc = {sizeof(desc)};
+    vb->GetVertexBufferDesc(&desc);
+    if (desc.dwCaps & D3DVBCAPS_OPTIMIZED) return b;  // can't be read
+    void* data = nullptr;
+    DWORD size = 0;
+    // Never wait: a buffer still in use counts as unknown (waiting on it could hang).
+    if (FAILED(vb->Lock(DDLOCK_READONLY | DDLOCK_NOSYSLOCK | DDLOCK_DONOTWAIT, &data, &size)) || !data) return b;
+    b = BoxOf(desc.dwFVF, static_cast<const BYTE*>(data) + start * FvfStride(desc.dwFVF), n);
+    vb->Unlock();
+    return b;
+}
+
+void LogDrawCall(const char* kind, DWORD fvf, const BYTE* verts, DWORD count, DWORD prims) {
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    DWORD stride = FvfStride(fvf);
+    bool rhw = (fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW;
+    D3DMATRIX wvp = MatMul(MatMul(g_lastWorld, g_lastView), g_lastProj);
+    DWORD behind = 0;
+    for (DWORD i = 0; verts && stride && i < count; ++i) {
+        const float* p = reinterpret_cast<const float*>(verts + i * stride);
+        float sx, sy;
+        if (rhw) {
+            sx = p[0];
+            sy = p[1];
+        } else {
+            float cx = p[0] * wvp._11 + p[1] * wvp._21 + p[2] * wvp._31 + wvp._41;
+            float cy = p[0] * wvp._12 + p[1] * wvp._22 + p[2] * wvp._32 + wvp._42;
+            float cw = p[0] * wvp._14 + p[1] * wvp._24 + p[2] * wvp._34 + wvp._44;
+            if (cw <= 1e-6f) {
+                ++behind;
+                continue;
+            }
+            sx = g_lastVp.dwX + (cx / cw + 1) * 0.5f * g_lastVp.dwWidth;
+            sy = g_lastVp.dwY + (1 - cy / cw) * 0.5f * g_lastVp.dwHeight;
+        }
+        x0 = std::min(x0, sx), x1 = std::max(x1, sx), y0 = std::min(y0, sy), y1 = std::max(y1, sy);
+    }
+    bool ortho = g_lastProj._34 == 0.0f && g_lastProj._44 == 1.0f;
+    unsigned long long hash = 0;
+    if (g_curTex0) {
+        auto h = g_texHash.find(g_curTex0);
+        if (h != g_texHash.end()) hash = h->second;
+    }
+    DDSURFACEDESC2 td = {sizeof(td)};
+    if (g_curTex0) g_curTex0->GetSurfaceDesc(&td);
+    Log("draw %3u %-5s %s%s%s%s z%.3f fvf 0x%03lx prims %4lu verts %4lu box %6.1f,%6.1f..%6.1f,%6.1f%s tex %lux%lu_%016llx",
+        g_drawLogIndex++, kind, rhw ? "RHW" : ortho ? "2D" : "3D", g_projKind == kProjWorld ? "-world" : g_projKind == kProjHud3D ? "-other" : "",
+        g_measuring ? "-measure" : "", IdentityView() ? (g_lastVp.dvMinZ < 0.5f ? "-overlay" : "-idview") : "", g_lastVp.dvMinZ, fvf, prims, count, x0, y0, x1, y1,
+        behind ? " (some behind)" : "", g_curTex0 ? td.dwWidth : 0, g_curTex0 ? td.dwHeight : 0, hash);
+    // 3D draws: the lighting and colour state (how terrain gets its fog-of-war darkness).
+    if (g_logDev && !rhw && !ortho) {
+        DWORD rs[8] = {};
+        const D3DRENDERSTATETYPE ids[8] = {D3DRENDERSTATE_LIGHTING, D3DRENDERSTATE_COLORVERTEX, D3DRENDERSTATE_DIFFUSEMATERIALSOURCE,
+                                           D3DRENDERSTATE_AMBIENTMATERIALSOURCE, D3DRENDERSTATE_AMBIENT, D3DRENDERSTATE_FOGENABLE,
+                                           D3DRENDERSTATE_FOGCOLOR, D3DRENDERSTATE_TEXTUREFACTOR};
+        for (int k = 0; k < 8; ++k) g_logDev->GetRenderState(ids[k], &rs[k]);
+        DWORD ts[6] = {};
+        g_logDev->GetTextureStageState(0, D3DTSS_COLOROP, &ts[0]);
+        g_logDev->GetTextureStageState(0, D3DTSS_COLORARG1, &ts[1]);
+        g_logDev->GetTextureStageState(0, D3DTSS_COLORARG2, &ts[2]);
+        g_logDev->GetTextureStageState(1, D3DTSS_COLOROP, &ts[3]);
+        g_logDev->GetTextureStageState(1, D3DTSS_COLORARG1, &ts[4]);
+        g_logDev->GetTextureStageState(1, D3DTSS_COLORARG2, &ts[5]);
+        D3DMATERIAL7 m = {};
+        g_logDev->GetMaterial(&m);
+        Log("     light %lu colorvertex %lu diffsrc %lu ambsrc %lu ambient %08lx fog %lu/%08lx tfactor %08lx | ts0 %lu(%lu,%lu) ts1 %lu(%lu,%lu) | "
+            "mat d %.2f,%.2f,%.2f a %.2f,%.2f,%.2f e %.2f,%.2f,%.2f",
+            rs[0], rs[1], rs[2], rs[3], rs[4], rs[5], rs[6], rs[7], ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], m.diffuse.r, m.diffuse.g,
+            m.diffuse.b, m.ambient.r, m.ambient.g, m.ambient.b, m.emissive.r, m.emissive.g, m.emissive.b);
+        if (verts && (fvf & D3DFVF_DIFFUSE) && count) {
+            // Vertex colours: min / max luminance and a few samples.
+            DWORD off = 12 + ((fvf & D3DFVF_NORMAL) ? 12 : 0);
+            int lo = 999, hi = -1;
+            for (DWORD i = 0; i < count; ++i) {
+                DWORD c = *reinterpret_cast<const DWORD*>(verts + i * stride + off);
+                int l = (((c >> 16) & 255) + ((c >> 8) & 255) + (c & 255)) / 3;
+                lo = std::min(lo, l), hi = std::max(hi, l);
+            }
+            Log("     vertex colour luminance %d..%d (first %08lx)", lo, hi, *reinterpret_cast<const DWORD*>(verts + off));
+        }
+    }
+}
+
+void LogDrawVB(const char* kind, LPDIRECT3DVERTEXBUFFER7 vb, DWORD start, DWORD n, DWORD prims) {
+    if (!vb) return;
+    D3DVERTEXBUFFERDESC desc = {sizeof(desc)};
+    vb->GetVertexBufferDesc(&desc);
+    void* data = nullptr;
+    DWORD size = 0;
+    HRESULT hr = (desc.dwCaps & D3DVBCAPS_OPTIMIZED) ? E_FAIL : vb->Lock(DDLOCK_READONLY | DDLOCK_NOSYSLOCK | DDLOCK_DONOTWAIT, &data, &size);
+    if (FAILED(hr) || !data) {
+        LogDrawCall(kind, desc.dwFVF, nullptr, n, prims);  // optimized mesh: everything but the box
+        return;
+    }
+    LogDrawCall(kind, desc.dwFVF, static_cast<const BYTE*>(data) + start * FvfStride(desc.dwFVF), n, prims);
+    vb->Unlock();
+}
+
+DWORD PrimCount(D3DPRIMITIVETYPE t, DWORD n) {
+    switch (t) {
+        case D3DPT_TRIANGLELIST: return n / 3;
+        case D3DPT_TRIANGLESTRIP:
+        case D3DPT_TRIANGLEFAN: return n > 2 ? n - 2 : 0;
+        case D3DPT_LINELIST: return n / 2;
+        case D3DPT_LINESTRIP: return n > 1 ? n - 1 : 0;
+        default: return n;
+    }
+}
+
 // A new surface may reuse the address of a released texture: forget what we knew.
 void ForgetTexture(IDirectDrawSurface7* s) { g_texHash.erase(s); }
 
 void HookDeviceActivity(IDirect3DDevice7* dev) {
     HookVtable(dev, 5, hBeginScene, oBeginScene);
-    if (g_texDump || g_texReplace) {
+    if (g_texDump || g_texReplace || CompactHudActive()) {
         HookVtable(dev, 43, hLoad, oLoad);
-        if (g_texReplace) HookVtable(dev, 35, hSetTexture, oSetTexture);
+        if (g_texReplace || CompactHudActive()) HookVtable(dev, 35, hSetTexture, oSetTexture);
         Log("Textures: dump %d, replace %d (%u replacement file(s))", g_texDump, g_texReplace, (unsigned)g_texFiles.size());
     }
 }
@@ -890,8 +1642,48 @@ BOOL WINAPI hGetMessageA(LPMSG m, HWND w, UINT a, UINT b) {
 }
 void UpdateMouseClip();
 
+DWORD g_mainThreadId = 0;  // the thread running the game's message loop (hang watchdog)
+
+// Hang watchdog (MonitorThread): when no frame was finished for a few seconds, log where
+// the main thread is (instruction pointer and the EBP-chained return addresses).
+void LogStuckMainThread() {
+    if (!g_mainThreadId) return;
+    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, g_mainThreadId);
+    if (!t) return;
+    // Never log (or take any lock) while the main thread is suspended: it may hold the log's
+    // lock. Collect the addresses first, resume, then log.
+    DWORD addrs[17];
+    int n = 0;
+    if (SuspendThread(t) != (DWORD)-1) {
+        CONTEXT c = {};
+        c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(t, &c)) {
+            addrs[n++] = c.Eip;
+            DWORD ebp = c.Ebp;
+            for (int i = 0; i < 16 && ebp && !IsBadReadPtr(reinterpret_cast<void*>(ebp), 8); ++i) {
+                addrs[n++] = reinterpret_cast<DWORD*>(ebp)[1];
+                DWORD next = reinterpret_cast<DWORD*>(ebp)[0];
+                if (next <= ebp) break;
+                ebp = next;
+            }
+        }
+        ResumeThread(t);
+    }
+    CloseHandle(t);
+    for (int i = 0; i < n; ++i) {
+        HMODULE mod = nullptr;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(addrs[i]), &mod))
+            GetModuleFileNameA(mod, name, MAX_PATH);
+        Log("HANG: %s %08lx (%s+0x%lx)", i ? "  called from" : "main thread at", addrs[i],
+            strrchr(name, '\\') ? strrchr(name, '\\') + 1 : name, addrs[i] - (DWORD)mod);
+    }
+}
+
 BOOL WINAPI hPeekMessageA(LPMSG m, HWND w, UINT a, UINT b, UINT r) {
     InterlockedIncrement(&g_peekMsg);
+    if (!g_mainThreadId) g_mainThreadId = GetCurrentThreadId();
     PinGameThread("main");
     MaybePauseInBackground();
     UpdateMouseClip();
@@ -907,11 +1699,17 @@ void QueueMouse(DWORD ofs, DWORD data);  // with the DirectInput hooks below
 //   click             left mouse button down and up
 //   move=<dx>/<dy>    relative mouse move in mickeys
 //   blur=<ms>         act as if the game window were in the background for <ms> (pause test)
+//   cursor=<x>/<y>    simulated Windows cursor at 640x480 picture coords, -1/-1 = outside
+//                     (free-cursor test; needs FCFIX_FREE_CURSOR=1)
 struct InputStep {
     DWORD at;
     char action[64];
 };
 std::vector<InputStep> g_inputSteps;
+// "cursor=x/y": simulated Windows cursor for the free-cursor code (640x480 picture coords).
+bool g_testCursorSet = false;
+LONG g_testCursorX, g_testCursorY;
+volatile LONG g_presentShot = 0;  // "pshot" pending: the step's time in ms (saved at the next Present)
 
 void ParseInputScript(char* s) {
     for (char* tok = strtok(s, ","); tok; tok = strtok(nullptr, ",")) {
@@ -932,6 +1730,8 @@ void SendKey(int vk) {
     Sleep(60);
     PostMessageW(g_gameWnd, WM_KEYUP, vk, 1 | (scan << 16) | 0xC0000000);
 }
+
+volatile bool g_watchArmRequested = false;  // "watcharm" input step
 
 void RunInputStep(const InputStep& st) {
     if (strncmp(st.action, "key=", 4) == 0) {
@@ -969,6 +1769,56 @@ void RunInputStep(const InputStep& st) {
         PostMessageW(g_gameWnd, WM_SYSKEYDOWN, VK_F4, 1 | (scan << 16) | (1 << 29));
     } else if (strncmp(st.action, "blur=", 5) == 0) {
         g_testBlurUntil = GetTickCount() + (DWORD)atoi(st.action + 5);
+    } else if (strcmp(st.action, "down") == 0 || strcmp(st.action, "up") == 0) {
+        // Left button down / up on its own (drags: down, cursor=..., up).
+        QueueMouse(DIMOFS_BUTTON0, st.action[0] == 'd' ? 0x80 : 0x00);
+    } else if (strncmp(st.action, "hold=", 5) == 0) {
+        // hold=<vk>/<ms>: key down for that long, with auto-repeat like a held key.
+        int vk = 0, ms = 0;
+        sscanf(st.action + 5, "%d/%d", &vk, &ms);
+        UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        auto qms = [] {
+            LARGE_INTEGER q, f;
+            QueryPerformanceCounter(&q);
+            QueryPerformanceFrequency(&f);
+            return q.QuadPart * 1000.0 / f.QuadPart;
+        };
+        Log("keydown %d t=%.1fms", vk, qms());
+        PostMessageW(g_gameWnd, WM_KEYDOWN, vk, 1 | (scan << 16));
+        for (int t = 0; t < ms; t += 50) {
+            Sleep(50);
+            PostMessageW(g_gameWnd, WM_KEYDOWN, vk, 1 | (scan << 16) | (1 << 30));
+        }
+        PostMessageW(g_gameWnd, WM_KEYUP, vk, 1 | (scan << 16) | 0xC0000000);
+        Log("keyup %d t=%.1fms", vk, qms());
+    } else if (strcmp(st.action, "altenter") == 0) {
+        UINT scan = MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC);
+        PostMessageW(g_gameWnd, WM_SYSKEYDOWN, VK_RETURN, 1 | (scan << 16) | (1 << 29));
+        Sleep(60);
+        PostMessageW(g_gameWnd, WM_SYSKEYUP, VK_RETURN, 1 | (scan << 16) | (1 << 29) | 0xC0000000);
+    } else if (strncmp(st.action, "wmclick=", 8) == 0) {
+        // Windows left click at game coordinates x/y (what a real click sends with FreeCursor).
+        int gx = 0, gy = 0;
+        sscanf(st.action + 8, "%d/%d", &gx, &gy);
+        RECT rc;
+        GetClientRect(g_gameWnd, &rc);
+        LPARAM pos = MAKELPARAM(gx * rc.right / 640, gy * rc.bottom / 480);
+        PostMessageW(g_gameWnd, WM_MOUSEMOVE, 0, pos);
+        PostMessageW(g_gameWnd, WM_LBUTTONDOWN, MK_LBUTTON, pos);
+        QueueMouse(DIMOFS_BUTTON0, 0x80);
+        Sleep(120);
+        PostMessageW(g_gameWnd, WM_LBUTTONUP, 0, pos);
+        QueueMouse(DIMOFS_BUTTON0, 0x00);
+    } else if (strcmp(st.action, "watcharm") == 0) {
+        g_watchArmRequested = true;  // FCFIX_WATCH_MASTER: arm on the camera in use now
+    } else if (strcmp(st.action, "drawlog") == 0) {
+        InterlockedExchange(&g_drawLogRequest, 1);
+    } else if (strcmp(st.action, "pshot") == 0) {
+        InterlockedExchange(&g_presentShot, (LONG)st.at);
+    } else if (strncmp(st.action, "cursor=", 7) == 0) {
+        // Simulated Windows cursor at x/y (640x480 picture coords; -1/-1 = outside the window).
+        sscanf(st.action + 7, "%ld/%ld", &g_testCursorX, &g_testCursorY);
+        g_testCursorSet = true;
     } else if (strncmp(st.action, "move=", 5) == 0) {
         int dx = 0, dy = 0;
         sscanf(st.action + 5, "%d/%d", &dx, &dy);
@@ -986,6 +1836,17 @@ DWORD WINAPI MonitorThread(LPVOID) {
         if (g_gameWnd && !start) start = GetTickCount();
         while (start && next < g_inputSteps.size() && GetTickCount() - start >= g_inputSteps[next].at)
             RunInputStep(g_inputSteps[next++]);
+        // Hang watchdog: no finished frame for 4 s while running (not paused) -> log where.
+        static unsigned lastFrames = 0;
+        static DWORD lastChange = GetTickCount(), hangLogs = 0;
+        if (g_frames != lastFrames || g_paused) {
+            lastFrames = g_frames;
+            lastChange = GetTickCount();
+        } else if (g_frames > 100 && GetTickCount() - lastChange > 4000 && hangLogs < 3) {
+            ++hangLogs;
+            lastChange = GetTickCount();
+            LogStuckMainThread();
+        }
         if ((g_headless || g_frames < 2000 || g_audioLog) && GetTickCount() - lastReport >= 3000) {
             lastReport = GetTickCount();
             if (g_audioLog) ReportMusicStreams();
@@ -1012,6 +1873,8 @@ DWORD WINAPI MonitorThread(LPVOID) {
 
 const DWORD kWindowedStyle = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN;
 const DWORD kFullscreenStyle = WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN;
+// Never topmost, and no extra edges (they put a 2-pixel frame around the full-screen picture).
+const DWORD kStrippedExStyles = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE;
 const UINT WM_FCFIX_APPLY = WM_APP + 0x4643;  // "FC": (re)apply the window mode
 
 bool g_fullscreen = true;     // current mode
@@ -1055,7 +1918,7 @@ void ApplyWindowMode() {
     RECT r = DesiredRect(w);
     g_allowWindowChange = true;
     SetWindowLongA(w, GWL_STYLE, (LONG)(g_fullscreen ? kFullscreenStyle : kWindowedStyle));
-    SetWindowLongA(w, GWL_EXSTYLE, GetWindowLongA(w, GWL_EXSTYLE) & ~WS_EX_TOPMOST);
+    SetWindowLongA(w, GWL_EXSTYLE, GetWindowLongA(w, GWL_EXSTYLE) & ~kStrippedExStyles);
     SetWindowPos(w, HWND_NOTOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
                  SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
     g_allowWindowChange = false;
@@ -1103,6 +1966,10 @@ LRESULT CALLBACK FixWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_SYSKEYDOWN && wp == VK_F4 && (lp & (1 << 29))) QuitGameNow("Alt+F4");
     if (msg == WM_CLOSE) QuitGameNow("window closed");
     if (msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_CLOSE) QuitGameNow("window closed");
+    if (g_freeCursor && msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
+        SetCursor(nullptr);  // the game draws its own cursor over the picture
+        return TRUE;
+    }
     if (g_manageWindow) {
         switch (msg) {
             case WM_FCFIX_APPLY:
@@ -1163,16 +2030,44 @@ LRESULT CALLBACK FixWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!(p->flags & SWP_NOZORDER) && p->hwndInsertAfter == HWND_TOPMOST) p->hwndInsertAfter = HWND_NOTOPMOST;
                 break;
             }
+            case WM_WINDOWPOSCHANGED: {
+                // dgVoodoo sizes the window to its own resolution (1280x960 client) about a
+                // second after a mode change, with SWP_NOSENDCHANGING, so WM_WINDOWPOSCHANGING
+                // above never sees it. Put the window back where it belongs.
+                auto* p = reinterpret_cast<WINDOWPOS*>(lp);
+                if ((p->flags & SWP_NOSENDCHANGING) && !(p->flags & SWP_NOSIZE) && !g_allowWindowChange &&
+                    !g_inSizeMove && !IsIconic(w)) {
+                    RECT want = DesiredRect(w), now;
+                    GetWindowRect(w, &now);
+                    if (!EqualRect(&want, &now)) {
+                        if (Budget("restore-size", 20))
+                            Log("Window: resized behind our back to %ldx%ld; restoring %ldx%ld", now.right - now.left,
+                                now.bottom - now.top, want.right - want.left, want.bottom - want.top);
+                        PostMessageA(w, WM_FCFIX_APPLY, 0, 0);
+                    }
+                }
+                break;
+            }
             case WM_STYLECHANGING:
                 if (!g_allowWindowChange) {
                     auto* s = reinterpret_cast<STYLESTRUCT*>(lp);
                     if (wp == (WPARAM)GWL_STYLE) s->styleNew = (g_fullscreen ? kFullscreenStyle : kWindowedStyle) | (s->styleNew & WS_MINIMIZE);
-                    if (wp == (WPARAM)GWL_EXSTYLE) s->styleNew &= ~WS_EX_TOPMOST;
+                    if (wp == (WPARAM)GWL_EXSTYLE) s->styleNew &= ~kStrippedExStyles;
                 }
                 break;
         }
     }
     LRESULT r = CallWindowProcA(g_gameWndProc, w, msg, wp, lp);
+    if (msg == WM_WINDOWPOSCHANGED && Budget("winpos", 40)) {
+        auto* p = reinterpret_cast<WINDOWPOS*>(lp);
+        RECT c = {};
+        GetClientRect(w, &c);
+        Log("window pos changed: %d,%d %dx%d flags 0x%x, client %ldx%ld, style 0x%08lx ex 0x%08lx", p->x, p->y, p->cx, p->cy,
+            p->flags, c.right, c.bottom, (DWORD)GetWindowLongA(w, GWL_STYLE), (DWORD)GetWindowLongA(w, GWL_EXSTYLE));
+    }
+    if ((msg == WM_SIZE || msg == WM_SYSCOMMAND || msg == WM_DISPLAYCHANGE || msg == WM_LBUTTONDOWN ||
+         msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDOWN || msg == WM_SYSKEYDOWN) && Budget("wnddiag", 60))
+        Log("wndproc diag msg=0x%04x wp=0x%lx lp=0x%lx", msg, (DWORD)wp, (DWORD)lp);
     if (g_headless) {
         bool interesting = msg == WM_ACTIVATEAPP || msg == WM_ACTIVATE || msg == WM_SETFOCUS || msg == WM_KILLFOCUS ||
                            msg == WM_SHOWWINDOW || msg == WM_SIZE || msg == WM_TIMER;
@@ -1196,11 +2091,72 @@ DWORD g_pauseStartTgt, g_pauseStartTick, g_pausedMs;  // ms clocks
 LONGLONG g_pauseStartQpc, g_pausedQpc;                // performance counter
 bool g_inPauseLoop = false;
 
-DWORD WINAPI hTimeGetTime() { return (g_paused ? g_pauseStartTgt : oTimeGetTime()) - g_pausedMs; }
-DWORD WINAPI hGetTickCount() { return (g_paused ? g_pauseStartTick : oGetTickCount()) - g_pausedMs; }
+// ---- Faster menus ([Display] MenuSpeed, FCFIX_MENU_SPEED) ----
+// Outside missions the game's own clocks run MenuSpeed times faster for the game's main
+// thread and its timer thread (so its menu animations do), and its periodic timer fires
+// that much more often. The music, sound and movie code reads real time (other threads /
+// Smush.dll). In missions everything runs at normal speed; the extra time gained in menus
+// stays added (the clocks never jump back).
+double g_menuSpeed = 2.0;
+DWORD g_timerThreadId = 0;
+CRITICAL_SECTION g_warpLock;
+double g_warpMs = 0;  // extra milliseconds the fast clocks are ahead
+LONGLONG g_warpLastQpc = 0;
+bool MenuWarpActive() { return g_menuSpeed > 1.001 && !g_missionMode && !g_paused && g_gameWnd; }
+bool WarpThread() {
+    DWORD t = GetCurrentThreadId();
+    return t == g_mainThreadId || t == g_timerThreadId;
+}
+// The current warp in ms (advanced on every clock read).
+double WarpMs() {
+    if (g_menuSpeed <= 1.001 || !oQPC) return 0;
+    static LONGLONG freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f.QuadPart; }();
+    static bool init = (InitializeCriticalSection(&g_warpLock), true);
+    (void)init;
+    LARGE_INTEGER q;
+    oQPC(&q);
+    EnterCriticalSection(&g_warpLock);
+    if (g_warpLastQpc && q.QuadPart > g_warpLastQpc && MenuWarpActive())
+        g_warpMs += (q.QuadPart - g_warpLastQpc) * 1000.0 / freq * (g_menuSpeed - 1);
+    if (q.QuadPart > g_warpLastQpc) g_warpLastQpc = q.QuadPart;
+    double w = g_warpMs;
+    LeaveCriticalSection(&g_warpLock);
+    return w;
+}
+DWORD WarpAdd() { return WarpThread() ? (DWORD)WarpMs() : 0; }
+
+DWORD WINAPI hTimeGetTime() { return (g_paused ? g_pauseStartTgt : oTimeGetTime()) - g_pausedMs + WarpAdd(); }
+// GetTickCount only moves every ~15.6 ms; the game advances its camera (and more) when it
+// changes, so at any frame rate the camera moved in 64 steps a second. A millisecond-accurate
+// tick count (from the performance counter, same rate and start) lets it move every frame.
+// FCFIX_FINE_TICKS=0 turns it off.
+bool g_fineTicks = true;
+DWORD FineTickCount() {
+    static LONGLONG base = 0, freq = 0;
+    static DWORD baseTick = 0;
+    LARGE_INTEGER q;
+    (oQPC ? oQPC : QueryPerformanceCounter)(&q);
+    if (!freq) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        freq = f.QuadPart;
+        base = q.QuadPart;
+        baseTick = oGetTickCount ? oGetTickCount() : GetTickCount();
+    }
+    return baseTick + (DWORD)((q.QuadPart - base) * 1000 / freq);
+}
+DWORD WINAPI hGetTickCount() {
+    return (g_paused ? g_pauseStartTick : g_fineTicks ? FineTickCount() : oGetTickCount()) - g_pausedMs + WarpAdd();
+}
 BOOL WINAPI hQPC(LARGE_INTEGER* c) {
     BOOL ok = oQPC(c);
-    if (ok) c->QuadPart = (g_paused ? g_pauseStartQpc : c->QuadPart) - g_pausedQpc;
+    if (ok) {
+        c->QuadPart = (g_paused ? g_pauseStartQpc : c->QuadPart) - g_pausedQpc;
+        if (WarpThread() && g_menuSpeed > 1.001) {
+            static LONGLONG freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f.QuadPart; }();
+            c->QuadPart += (LONGLONG)(WarpMs() * freq / 1000);
+        }
+    }
     return ok;
 }
 
@@ -1214,12 +2170,25 @@ void CALLBACK TimerThunkProc(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR a, DWO
     auto* t = reinterpret_cast<TimerThunk*>(user);
     PinGameThread("timer");  // the game's timer callbacks run with its other threads
     while (g_paused) Sleep(15);
+    if (t->periodic) g_timerThreadId = GetCurrentThreadId();
     t->proc(id, msg, t->user, a, b);
+    // Faster menus: fire MenuSpeed times as often (on average).
+    if (t->periodic) {
+        static double owed = 0;
+        if (MenuWarpActive()) {
+            owed += g_menuSpeed - 1;
+            for (; owed >= 1; owed -= 1) t->proc(id, msg, t->user, a, b);
+        } else {
+            owed = 0;
+        }
+    }
     if (!t->periodic) delete t;
 }
 MMRESULT WINAPI hTimeSetEvent(UINT delay, UINT res, LPTIMECALLBACK proc, DWORD_PTR user, UINT flags) {
     if (!proc || (flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE)))
         return oTimeSetEvent(delay, res, proc, user, flags);
+    Log("timeSetEvent(delay %u ms, resolution %u, %s) from %p", delay, res, (flags & TIME_PERIODIC) ? "periodic" : "one-shot",
+        _ReturnAddress());
     auto* t = new TimerThunk{proc, user, (flags & TIME_PERIODIC) != 0};
     MMRESULT id = oTimeSetEvent(delay, res, TimerThunkProc, reinterpret_cast<DWORD_PTR>(t), flags);
     if (!id) delete t;
@@ -1267,7 +2236,8 @@ bool g_clipping = false;
 
 void UpdateMouseClip() {
     if (!g_manageWindow || g_headless || !g_gameWnd) return;
-    bool want = !g_paused && !g_inSizeMove && GameInFront() && !IsIconic(g_gameWnd);
+    // With a free cursor only full screen clips (it keeps the cursor on the game's monitor).
+    bool want = (g_fullscreen || !g_freeCursor) && !g_paused && !g_inSizeMove && GameInFront() && !IsIconic(g_gameWnd);
     RECT r = {};
     if (want) {
         GetClientRect(g_gameWnd, &r);
@@ -1303,7 +2273,7 @@ void MaybePauseInBackground() {
 
     g_inPauseLoop = true;
     g_pauseStartTgt = oTimeGetTime ? oTimeGetTime() : timeGetTime();
-    g_pauseStartTick = oGetTickCount ? oGetTickCount() : GetTickCount();
+    g_pauseStartTick = g_fineTicks ? FineTickCount() : oGetTickCount ? oGetTickCount() : GetTickCount();
     LARGE_INTEGER q;
     (oQPC ? oQPC : QueryPerformanceCounter)(&q);
     g_pauseStartQpc = q.QuadPart;
@@ -1339,7 +2309,48 @@ void MaybePauseInBackground() {
     Log("Resumed after %lu ms", GetTickCount() - realStart);
 }
 
+void* Hotpatch(const char* dll, const char* func, void* hook);
+
+// dgVoodoo (windowed) re-sizes the game window to its own resolution (1280x960 client) about
+// every 2 s, with SWP_NOSENDCHANGING so WM_WINDOWPOSCHANGING never sees it: full screen
+// collapsed to a 1280x960 window in the corner. Every in-process SetWindowPos on the game
+// window that isn't ours keeps its other effects but may not move or resize it.
+using SetWindowPos_t = BOOL(WINAPI*)(HWND, HWND, int, int, int, int, UINT);
+SetWindowPos_t oSetWindowPos;
+BOOL WINAPI hSetWindowPos(HWND w, HWND after, int x, int y, int cx, int cy, UINT flags) {
+    if (w && w == g_gameWnd && !g_allowWindowChange && (flags & (SWP_NOSIZE | SWP_NOMOVE)) != (SWP_NOSIZE | SWP_NOMOVE)) {
+        if (Budget("block-setwindowpos", 10)) {
+            HMODULE caller = nullptr;
+            char name[MAX_PATH] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   static_cast<LPCSTR>(_ReturnAddress()), &caller))
+                GetModuleFileNameA(caller, name, MAX_PATH);
+            Log("Window: blocked SetWindowPos(%d,%d %dx%d, flags 0x%x) from %s", x, y, cx, cy, flags,
+                strrchr(name, '\\') ? strrchr(name, '\\') + 1 : name);
+        }
+        flags |= SWP_NOSIZE | SWP_NOMOVE;
+    }
+    return oSetWindowPos(w, after, x, y, cx, cy, flags);
+}
+
 void HookDisplay() {
+    if (g_manageWindow) {
+        // On current Windows user32!SetWindowPos is a stub, `jmp [slot]` into win32u: swap the
+        // slot. Otherwise hotpatch it.
+        auto* f = reinterpret_cast<BYTE*>(GetProcAddress(GetModuleHandleA("user32.dll"), "SetWindowPos"));
+        if (f && f[0] == 0xFF && f[1] == 0x25) {
+            void** slot = *reinterpret_cast<void***>(f + 2);
+            DWORD old;
+            if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) {
+                oSetWindowPos = reinterpret_cast<SetWindowPos_t>(*slot);
+                *slot = reinterpret_cast<void*>(hSetWindowPos);
+                VirtualProtect(slot, sizeof(void*), old, &old);
+            }
+        } else if (f) {
+            oSetWindowPos = reinterpret_cast<SetWindowPos_t>(Hotpatch("user32.dll", "SetWindowPos", reinterpret_cast<void*>(hSetWindowPos)));
+        }
+        Log("Window: SetWindowPos guard %d", oSetWindowPos != nullptr);
+    }
     oTimeGetTime = reinterpret_cast<timeGetTime_t>(HookImport("WINMM.dll", "timeGetTime", reinterpret_cast<void*>(hTimeGetTime)));
     oGetTickCount = reinterpret_cast<GetTickCount_t>(HookImport("KERNEL32.dll", "GetTickCount", reinterpret_cast<void*>(hGetTickCount)));
     oQPC = reinterpret_cast<QPC_t>(HookImport("KERNEL32.dll", "QueryPerformanceCounter", reinterpret_cast<void*>(hQPC)));
@@ -1446,9 +2457,16 @@ HRESULT WINAPI hDIAcquire(IDirectInputDeviceA* d) {
 }
 HRESULT WINAPI hDISetCoop(IDirectInputDeviceA* d, HWND w, DWORD flags) {
     DWORD use = flags;
-    if (g_headless) use = (flags & ~(DISCL_EXCLUSIVE | DISCL_FOREGROUND)) | DISCL_NONEXCLUSIVE | DISCL_BACKGROUND;
+    const char* why = "";
+    if (g_headless) {
+        use = (flags & ~(DISCL_EXCLUSIVE | DISCL_FOREGROUND)) | DISCL_NONEXCLUSIVE | DISCL_BACKGROUND;
+        why = ", headless: background";
+    } else if (g_freeCursor) {
+        use = (flags & ~DISCL_EXCLUSIVE) | DISCL_NONEXCLUSIVE;  // keep the Windows cursor free
+        why = ", free cursor: non-exclusive";
+    }
     HRESULT hr = oDISetCoop(d, w, use);
-    Log("DirectInputDevice::SetCooperativeLevel(0x%lx%s) -> 0x%08lx", flags, use != flags ? ", headless: background" : "", hr);
+    Log("DirectInputDevice::SetCooperativeLevel(0x%lx%s) -> 0x%08lx", flags, use != flags ? why : "", hr);
     return hr;
 }
 // Scripted mouse input (headless testing). The monitor thread queues events; the game
@@ -1493,6 +2511,9 @@ HRESULT WINAPI hDIGetState(IDirectInputDeviceA* d, DWORD n, LPVOID data) {
         LeaveCriticalSection(&g_inputLock);
         hr = DI_OK;
     }
+    // Over the freed part of the compact HUD's band the game still sees its HUD: drop clicks.
+    if (g_cursorDead && SUCCEEDED(hr) && data && n >= sizeof(DIMOUSESTATE))
+        memset(static_cast<DIMOUSESTATE*>(data)->rgbButtons, 0, sizeof(DIMOUSESTATE::rgbButtons));
     return hr;
 }
 HRESULT WINAPI hDIGetData(IDirectInputDeviceA* d, DWORD sz, LPDIDEVICEOBJECTDATA od, LPDWORD n, DWORD f) {
@@ -1522,6 +2543,237 @@ HRESULT WINAPI hDIGetData(IDirectInputDeviceA* d, DWORD sz, LPDIDEVICEOBJECTDATA
         hr = DI_OK;
     }
     return hr;
+}
+
+// ---- free Windows cursor ----
+// The game's mouse object is updated once per frame by a thiscall method (0x67a170): it adds
+// the DirectInput deltas to the cursor position at +0x38/+0x3c, clamps that to
+// [+0x28,+0x30] x [+0x2c,+0x34], and accumulates how far the mouse pushed past the edges in
+// +0x40/+0x44 (edge scrolling). With FreeCursor the mouse is read non-exclusively, so the
+// Windows cursor moves freely (it can leave a windowed game), and after each update the
+// game's cursor is put where the Windows cursor is over the picture. Outside the window the
+// game cursor and the edge-push stay as they were.
+constexpr DWORD kMouseUpdateFn = 0x67a170;
+const BYTE kMouseUpdatePrologue[] = {0x83, 0xEC, 0x34, 0x53, 0x55, 0x56, 0x8B, 0xF1};
+using MouseUpdate_t = void(__fastcall*)(void*, void*);
+MouseUpdate_t oMouseUpdate;
+
+// The part of the client area the game picture fills (dgVoodoo keeps the display aspect).
+RECT PictureRect() {
+    RECT rc;
+    GetClientRect(g_gameWnd, &rc);
+    int w = rc.right, h = rc.bottom, pw = w, ph = h;
+    float a = DisplayAspect();
+    if (w > h * a + 0.5f) pw = (int)(h * a + 0.5f);
+    else ph = (int)(w / a + 0.5f);
+    rc.left = (w - pw) / 2;
+    rc.top = (h - ph) / 2;
+    rc.right = rc.left + pw;
+    rc.bottom = rc.top + ph;
+    return rc;
+}
+
+void __fastcall hMouseUpdate(void* self, void*) {
+    auto* m = static_cast<BYTE*>(self);
+    auto field = [m](int ofs) -> LONG& { return *reinterpret_cast<LONG*>(m + ofs); };
+    LONG oldX = field(0x38), oldY = field(0x3c), oldPushX = field(0x40), oldPushY = field(0x44);
+    LONG oldMoveX = field(0x48), oldMoveY = field(0x4c);
+    // While +0x6c is set and +0x24 clear the update also moves the Windows cursor to the game
+    // cursor (SetCursorPos), which would keep pulling it back into the window: skip that.
+    BYTE noWarp = m[0x24];
+    if (g_freeCursor) m[0x24] = 1;
+    oMouseUpdate(self, nullptr);
+    m[0x24] = noWarp;
+    if (!g_freeCursor || !g_gameWnd) return;
+    LONG x0 = field(0x28), y0 = field(0x2c), x1 = field(0x30), y1 = field(0x34);
+    if (Budget("mouse-bounds", 1))
+        Log("Free cursor: game cursor range %ld..%ld x %ld..%ld, sync-to-Windows flag %ld/%d", x0, x1, y0, y1, field(0x6c), m[0x24]);
+    if (x1 <= x0 || y1 <= y0) return;
+
+    POINT p;
+    RECT client;
+    GetClientRect(g_gameWnd, &client);
+    RECT pic = PictureRect();
+    if (g_headless) {
+        if (!g_testCursorSet) return;
+        p.x = pic.left + MulDiv(g_testCursorX, pic.right - pic.left, 640);
+        p.y = pic.top + MulDiv(g_testCursorY, pic.bottom - pic.top, 480);
+    } else {
+        if (g_paused || !GameInFront() || !GetCursorPos(&p) || !ScreenToClient(g_gameWnd, &p)) return;
+    }
+    if (!PtInRect(&client, p) || pic.right <= pic.left || pic.bottom <= pic.top) {
+        // Park the game cursor where it was, but out of the edge-scroll zone (measured: the
+        // last ~1% scrolls, 1.5% in doesn't), so the view doesn't keep scrolling while the
+        // Windows cursor is outside the window.
+        const LONG inset = 16;
+        g_gameCursorU = -1;  // no cursor sprite move while outside
+        g_cursorDead = false;
+        field(0x38) = std::max(x0 + inset, std::min(x1 - inset, oldX));
+        field(0x3c) = std::max(y0 + inset, std::min(y1 - inset, oldY));
+        field(0x40) = oldPushX;
+        field(0x44) = oldPushY;
+        field(0x48) = oldMoveX + (field(0x38) - oldX);  // the game only re-reads the cursor when it moved
+        field(0x4c) = oldMoveY + (field(0x3c) - oldY);
+        return;
+    }
+    LONG px = std::max(pic.left, std::min(pic.right - 1, p.x)) - pic.left;
+    LONG py = std::max(pic.top, std::min(pic.bottom - 1, p.y)) - pic.top;
+    // Where on the picture (0..1), then where the game must think it is (compact HUD).
+    float u = (px + 0.5f) / (pic.right - pic.left), v = (py + 0.5f) / (pic.bottom - pic.top);
+    g_osCursorU = u, g_osCursorV = v;
+    bool dead = false;
+    HudMapCursor(u, v, &dead);
+    g_cursorDead = dead;
+    LONG nx = std::min(x1, x0 + (LONG)(u * (x1 - x0 + 1)));
+    LONG ny = std::min(y1, y0 + (LONG)(v * (y1 - y0 + 1)));
+    g_gameCursorU = (nx - x0) / (float)(x1 - x0);
+    g_gameCursorV = (ny - y0) / (float)(y1 - y0);
+    // +0x48/+0x4c collect the movement since the game last looked; the menus only redraw
+    // the cursor when it is non-zero, so report the jump as movement.
+    field(0x48) += nx - field(0x38);
+    field(0x4c) += ny - field(0x3c);
+    field(0x38) = nx;
+    field(0x3c) = ny;
+}
+
+void HookMouseUpdate() {
+    auto* fn = reinterpret_cast<BYTE*>(kMouseUpdateFn);
+    if (IsBadReadPtr(fn, sizeof(kMouseUpdatePrologue)) || memcmp(fn, kMouseUpdatePrologue, sizeof(kMouseUpdatePrologue)) != 0) {
+        Log("Free cursor: mouse update hook skipped (unexpected code)");
+        g_freeCursor = false;
+        return;
+    }
+    auto* tramp = static_cast<BYTE*>(VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    memcpy(tramp, fn, 8);
+    tramp[8] = 0xE9;
+    *reinterpret_cast<DWORD*>(tramp + 9) = (DWORD)(fn + 8) - (DWORD)(tramp + 13);
+    oMouseUpdate = reinterpret_cast<MouseUpdate_t>(tramp);
+    DWORD old;
+    VirtualProtect(fn, 8, PAGE_EXECUTE_READWRITE, &old);
+    fn[0] = 0xE9;
+    *reinterpret_cast<DWORD*>(fn + 1) = (DWORD)reinterpret_cast<void*>(hMouseUpdate) - (DWORD)(fn + 5);
+    fn[5] = fn[6] = fn[7] = 0x90;
+    VirtualProtect(fn, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, 8);
+    Log("Free cursor: hooked mouse update");
+}
+
+// ---- Responsive camera ([Display] ResponsiveCamera, FCFIX_RESPONSIVE_CAMERA) ----
+// The mission camera is run by the game's scripts in the ~8 Hz simulation tick: each tick
+// computes a new target position and look-at point, and every frame the drawn camera slides
+// between the PREVIOUS two targets, so it lags ~2 ticks (~250 ms) behind. The script then
+// hands its pose (3x3 look-at rotation + position) to the view's SetPose (0x66a4f0). Its
+// variables, relative to the drawn position P (floats):
+//   P+0 drawn position, P+3 drawn look-at point, P+15 pose (rows right/up/forward, then P+24
+//   position), P-27 newest target, P+27 previous, P+33 the one before; look-at points:
+//   P-12 newest, P+69 previous, P+75 the one before.
+// fcfix hands SetPose the same slide one tick later (previous -> newest) instead, at the
+// script's own progress through the tick. The script's state is untouched; when the
+// variables around a pose don't fit this layout exactly, the pose passes unchanged.
+constexpr DWORD kSetPoseFn = 0x66a4f0;
+const BYTE kSetPosePrologue[] = {0x53, 0x8B, 0xD9, 0x8B, 0x4C, 0x24, 0x08, 0x56};
+using SetPose_t = DWORD(__fastcall*)(void*, void*, DWORD, const float*);
+SetPose_t oSetPose;
+bool g_responsiveCamera = true;
+
+bool Near3(const float* a, const float* b, float tol) {
+    return fabsf(a[0] - b[0]) <= tol && fabsf(a[1] - b[1]) <= tol && fabsf(a[2] - b[2]) <= tol;
+}
+
+// Look-at rotation as the script builds it: right = norm(up x fwd) (no roll), up' = fwd x right.
+bool LookAt(const float* from, const float* to, float* rot) {
+    float f[3] = {to[0] - from[0], to[1] - from[1], to[2] - from[2]};
+    float fl = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    float rl = sqrtf(f[2] * f[2] + f[0] * f[0]);
+    if (fl < 1e-4f || rl < 1e-4f * fl) return false;
+    for (float& c : f) c /= fl;
+    float r[3] = {f[2] / (rl / fl), 0.0f, -f[0] / (rl / fl)};
+    float u[3] = {f[1] * r[2] - f[2] * r[1], f[2] * r[0] - f[0] * r[2], f[0] * r[1] - f[1] * r[0]};
+    memcpy(rot, r, 12);
+    memcpy(rot + 3, u, 12);
+    memcpy(rot + 6, f, 12);
+    return true;
+}
+
+DWORD __fastcall hSetPose(void* self, void*, DWORD view, const float* pose) {
+    float ahead[12];
+    const float* P = pose - 15;
+    if (g_responsiveCamera && g_missionMode && pose && !IsBadReadPtr(P - 27, (75 + 3 + 27) * 4) &&
+        Near3(P, pose + 9, 0.0f)) {
+        const float *D = P, *F = P + 3, *N = P - 27, *Pv = P + 27, *PP = P + 33, *FN = P - 12, *FPv = P + 69, *FPP = P + 75;
+        // The script's progress through the tick, from where it drew the camera between the
+        // older targets (largest axis); while those two are equal, from the time since the
+        // newest target changed.
+        static float lastN[3];
+        static DWORD tickStart = 0, tickLen = 125;
+        DWORD now = FineTickCount();
+        if (!Near3(N, lastN, 0.0f)) {
+            DWORD len = now - tickStart;
+            if (len >= 60 && len <= 250) tickLen = len;
+            tickStart = now;
+            memcpy(lastN, N, 12);
+        }
+        int axis = 0;
+        for (int i = 1; i < 3; ++i)
+            if (fabsf(Pv[i] - PP[i]) > fabsf(Pv[axis] - PP[axis])) axis = i;
+        float span = Pv[axis] - PP[axis], a;
+        int why = 0;  // 0 = fits; else the failed check (for the log)
+        if (fabsf(span) > 1e-3f) {
+            a = (D[axis] - PP[axis]) / span;
+            if (!(a > -0.05f && a < 1.5f)) why = 1;
+            for (int i = 0; i < 3 && !why; ++i) {
+                if (fabsf(PP[i] + (Pv[i] - PP[i]) * a - D[i]) >= 0.05f + 0.002f * fabsf(Pv[i] - PP[i])) why = 2;
+                else if (fabsf(FPP[i] + (FPv[i] - FPP[i]) * a - F[i]) >= 0.05f + 0.002f * fabsf(FPv[i] - FPP[i])) why = 3;
+            }
+        } else {
+            a = (now - tickStart) / (float)tickLen;
+            if (!Near3(D, Pv, 0.05f)) why = 4;
+            else if (!Near3(F, FPv, 0.05f)) why = 5;
+        }
+        a = std::max(0.0f, std::min(1.0f, a));
+        // The pose must be the script's look-at of D -> F (else this isn't that camera).
+        float check[9];
+        if (!why && !LookAt(D, F, check)) why = 6;
+        for (int i = 0; i < 9 && !why; ++i)
+            if (fabsf(check[i] - pose[i]) >= 2e-3f) why = 7;
+        bool fits = why == 0;
+        static int lastWhy = -1;
+        if (why != lastWhy && Budget("camahead-fit", 40))
+            Log("Responsive camera: pose %p (view %lu) %s %d at t=%lu, a=%.3f", pose, view, why ? "doesn't fit, check" : "fits", why, now, a);
+        lastWhy = why;
+        float to[3], at[3];
+        for (int i = 0; i < 3; ++i) {
+            to[i] = Pv[i] + (N[i] - Pv[i]) * a;
+            at[i] = FPv[i] + (FN[i] - FPv[i]) * a;
+        }
+        if (fits && LookAt(to, at, ahead)) {
+            memcpy(ahead + 9, to, 12);
+            if (Budget("camahead", 1)) Log("Responsive camera: drawing the script camera one tick ahead (pose %p)", pose);
+            return oSetPose(self, nullptr, view, ahead);
+        }
+    }
+    return oSetPose(self, nullptr, view, pose);
+}
+
+void HookSetPose() {
+    auto* fn = reinterpret_cast<BYTE*>(kSetPoseFn);
+    if (IsBadReadPtr(fn, sizeof(kSetPosePrologue)) || memcmp(fn, kSetPosePrologue, sizeof(kSetPosePrologue)) != 0) {
+        Log("Responsive camera: skipped (unexpected code)");
+        return;
+    }
+    auto* tramp = static_cast<BYTE*>(VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    memcpy(tramp, fn, 8);
+    tramp[8] = 0xE9;
+    *reinterpret_cast<DWORD*>(tramp + 9) = (DWORD)(fn + 8) - (DWORD)(tramp + 13);
+    oSetPose = reinterpret_cast<SetPose_t>(tramp);
+    DWORD old;
+    VirtualProtect(fn, 8, PAGE_EXECUTE_READWRITE, &old);
+    fn[0] = 0xE9;
+    *reinterpret_cast<DWORD*>(fn + 1) = (DWORD)reinterpret_cast<void*>(hSetPose) - (DWORD)(fn + 5);
+    fn[5] = fn[6] = fn[7] = 0x90;
+    VirtualProtect(fn, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, 8);
+    Log("Responsive camera: hooked SetPose");
 }
 
 HRESULT WINAPI hDICreateDevice(IDirectInputA* di, REFGUID g, LPDIRECTINPUTDEVICEA* out, LPUNKNOWN outer) {
@@ -1573,15 +2825,24 @@ CameraCopy_t oCameraCopy;  // trampoline
 std::set<float> g_wideFovs;
 // Stage aspect factors (+0xf8, used by culling for the vertical extent) we already scaled.
 std::map<BYTE*, float> g_stageAspect;
+std::map<BYTE*, float> g_stageVAspect;  // near world stages: aspect we set for the compact HUD's taller view
 
 bool IsWidePerspective(const BYTE* camera) { return camera && g_wideScale != 1.0f && camera[0x54] && camera[0x57]; }
 
 // A stage drawn into the front depth slices is the HUD's 3D panels, not the world (checked
 // in a mission: excluding the 0.038 stage removes the parked panels and leaves the units
 // untouched). Learned from the stage's own SetViewport call on an earlier frame.
+// The near world stage (troopers, terrain, buildings: a thick depth slice starting in front of
+// 0.1) is widened like the far one. FCFIX_WIDEN_NEAR=0 restores the old behaviour (it was
+// left 4:3 and so drawn ~33% too wide); the HUD's 3D panels own thin slices and stay as is.
+// (g_widenNear is declared with the stage maps, above hSetTransform)
+
 bool IsHudStage(BYTE* camera) {
     auto it = g_stageMinZ.find(camera);
     if (it == g_stageMinZ.end()) return false;
+    // A thick slice is world (the near world stage); HUD panels drawn in it with an identity
+    // view are un-widened per draw (DrawHudPasses).
+    if (g_widenNear && IsWorldStage(camera)) return false;
     // Test switch: FCFIX_NOWIDEN_SLICES="0.509,0.038" also treats stages starting at
     // those depths as HUD.
     static std::vector<float> extra = [] {
@@ -1607,9 +2868,108 @@ void WidenCameraFov(BYTE* camera, const char* where) {
     if (Budget("widen", 30)) Log("Widescreen: %s camera %p tan(fov/2) %.4f -> %.4f", where, camera, original, *tanHalf);
 }
 
+extern bool g_watchArmed;
+extern volatile bool g_watchArmRequested;
+extern BYTE* volatile g_scriptCamPos;
+void ArmFovWatch(BYTE* camera, DWORD ofs, bool allThreadsWrites = false);
+
 void* __fastcall hCameraCopy(BYTE* dst, void* /*edx*/, BYTE* src) {
     void* r = oCameraCopy(dst, src);
     if (Budget("camcopy", 3)) Log("camera copy %p -> %p", src, dst);  // (also the mission marker for tests)
+    g_cameraCopiedThisFrame = true;
+    // Diagnostics: dump the master camera's floats when they change (FCFIX_DUMP_CAMERA=1).
+    static bool dump = [] { char s[8]; return GetEnvironmentVariableA("FCFIX_DUMP_CAMERA", s, sizeof(s)) && s[0] == '1'; }();
+    static float last[0x9c / 4];
+    static BYTE* firstDst = nullptr;
+    if (dump && src && g_missionMode && IsWidePerspective(dst) && !firstDst) firstDst = dst;
+    if (dump && src && dst == firstDst && memcmp(last, src, sizeof(last)) != 0 && Budget("camdump", 5000)) {
+        char line[1200];
+        int len = 0;
+        const float* f = reinterpret_cast<const float*>(src);
+        for (int i = 0; i < 0x9c / 4; ++i)
+            if (f[i] != last[i]) len += snprintf(line + len, sizeof(line) - len, " +%02x:%.3f", i * 4, f[i]);
+        memcpy(last, src, sizeof(last));
+        LARGE_INTEGER q, fr;
+        QueryPerformanceCounter(&q);
+        QueryPerformanceFrequency(&fr);
+        Log("camdump t=%.1fms%s", q.QuadPart * 1000.0 / fr.QuadPart, line);
+    }
+    // FCFIX_WATCH_MASTER=<offset>: watch that field of the camera copied into the stages.
+    static DWORD watchMaster = [] {
+        char s[16];
+        return GetEnvironmentVariableA("FCFIX_WATCH_MASTER", s, sizeof(s)) ? strtoul(s, nullptr, 0) : 0;
+    }();
+    // The world camera: the source of copies into the first widened stage of a mission (as the
+    // camera dump below).
+    static BYTE* watchDst = nullptr;
+    if (watchMaster && src && g_missionMode && IsWidePerspective(dst) && !watchDst) watchDst = dst;
+    if (watchMaster && g_watchArmRequested && dst == watchDst && Budget("copystack", 1)) {
+        // Who builds the camera each frame: our caller chain (EBP frames) at the world copy.
+        DWORD* ebp = reinterpret_cast<DWORD*>(_AddressOfReturnAddress()) - 1;
+        char line[400];
+        int len = snprintf(line, sizeof(line), "copy stack (src %p):", src);
+        for (int i = 0; i < 12 && !IsBadReadPtr(ebp, 8); ++i) {
+            len += snprintf(line + len, sizeof(line) - len, " %08lx", ebp[1]);
+            DWORD* next = reinterpret_cast<DWORD*>(ebp[0]);
+            if (next <= ebp) break;
+            ebp = next;
+        }
+        Log("%s", line);
+    }
+    // FCFIX_DUMP_VIEWOBJ=1: the object the stage setup at 0x742295 builds the camera from (its
+    // argument [esp+0x484]; from here: return address + 8 + 0x484). Log which of its first
+    // 0x200 bytes (as floats) change between copies.
+    static bool dumpObj = [] { char s[8]; return GetEnvironmentVariableA("FCFIX_DUMP_VIEWOBJ", s, sizeof(s)) && s[0] == '1'; }();
+    if (dumpObj && g_missionMode && _ReturnAddress() == reinterpret_cast<void*>(0x74230d)) {
+        BYTE* ret = static_cast<BYTE*>(_AddressOfReturnAddress());
+        BYTE* obj = *reinterpret_cast<BYTE**>(ret + 8 + 0x484);
+        static BYTE* lastObj = nullptr;
+        static float lastF[0x80];
+        if (!lastObj) lastObj = obj, Log("viewobj %p (tracking this one)", obj);
+        if (obj == lastObj && g_watchArmRequested && !g_watchArmed) {
+            Log("watch: view object %p +0x28 (writes, all threads)", obj);
+            ArmFovWatch(obj, 0x28, true);
+        }
+        if (obj == lastObj && !IsBadReadPtr(obj, 0x200)) {
+            const float* f = reinterpret_cast<const float*>(obj);
+            if (!g_watchArmRequested && Budget("viewobj", 400)) {
+                char line[1500];
+                int len = 0;
+                for (int i = 0; i < 0x80 && len < 1400; ++i)
+                    if (f[i] != lastF[i]) len += snprintf(line + len, sizeof(line) - len, " +%03x:%.3f", i * 4, f[i]);
+                memcpy(lastF, f, sizeof(lastF));
+                LARGE_INTEGER q, fr;
+                QueryPerformanceCounter(&q);
+                QueryPerformanceFrequency(&fr);
+                if (len) Log("viewobj t=%.1fms%s", q.QuadPart * 1000.0 / fr.QuadPart, line);
+            }
+        }
+    }
+    // Once the chase found the script's camera position variable: log which floats around it
+    // change, per frame, to find the script's camera velocity and its dynamics.
+    static BYTE* varsDst = nullptr;
+    if (g_scriptCamPos && !varsDst && IsWidePerspective(dst)) varsDst = dst;
+    static DWORD varsLast = 0;
+    if (g_scriptCamPos && dst == varsDst && FineTickCount() - varsLast >= 8 && !IsBadReadPtr(g_scriptCamPos - 0x800, 0x1000) &&
+        Budget("scriptvars", 1500)) {
+        varsLast = FineTickCount();
+        static float lastV[0x400];
+        const float* f = reinterpret_cast<const float*>(g_scriptCamPos - 0x800);
+        char line[6000];
+        int len = 0;
+        for (int i = 0; i < 0x400 && len < 5900; ++i)
+            if (f[i] != lastV[i] && (f[i] == f[i]) && fabsf(f[i]) < 1e7f && fabsf(f[i]) > 1e-12f)
+                len += snprintf(line + len, sizeof(line) - len, " %+d:%.7g", i * 4 - 0x800, f[i]);
+        memcpy(lastV, f, sizeof(lastV));
+        LARGE_INTEGER q, fr;
+        QueryPerformanceCounter(&q);
+        QueryPerformanceFrequency(&fr);
+        if (len) Log("scriptvars t=%.1fms%s", q.QuadPart * 1000.0 / fr.QuadPart, line);
+    }
+    if (watchMaster && g_watchArmRequested && !g_watchArmed && src && dst == watchDst) {
+        Log("watch: master camera %p, field +0x%lx", src, watchMaster);
+        ArmFovWatch(src, watchMaster, true);
+    }
     if (IsWidePerspective(dst)) WidenCameraFov(dst, "copied");
     return r;
 }
@@ -1620,6 +2980,13 @@ void* __fastcall hCameraCopy(BYTE* dst, void* /*edx*/, BYTE* src) {
 bool g_watchFov = false;
 bool g_watchArmed = false;
 void* g_watchAddr = nullptr;
+BYTE* volatile g_scriptCamPos = nullptr;  // the camera script's position variable (FCFIX_WATCH_CHASE)
+
+struct ArmRequest {
+    DWORD threadId;
+    void* addr;
+};
+DWORD WINAPI ArmWatchThread(LPVOID p);
 
 LONG CALLBACK WatchHandler(EXCEPTION_POINTERS* ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
@@ -1634,41 +3001,133 @@ LONG CALLBACK WatchHandler(EXCEPTION_POINTERS* ep) {
         seen[nSeen++] = c->Eip;
         Log("watch: FOV accessed by code at %08lx (next instruction), value %.4f", c->Eip, *static_cast<float*>(g_watchAddr));
     }
+    // FCFIX_WATCH_CHASE=1: when the write is the view-slot pose copy in 0x66b780 (dest pose at
+    // [ebp-0x14], source pose at edx-0x24 until 0x66bb15), move the watch to the same field of
+    // the source, on all threads, to climb to whoever really moves the camera.
+    static bool chase = [] { char s[8]; return GetEnvironmentVariableA("FCFIX_WATCH_CHASE", s, sizeof(s)) && s[0] == '1'; }();
+    if (chase && c->Eip >= 0x66bb05 && c->Eip <= 0x66bb15) {
+        DWORD dstBase = *reinterpret_cast<DWORD*>(c->Ebp - 0x14);
+        DWORD srcBase = c->Edx - 0x24;
+        DWORD ofs = reinterpret_cast<DWORD>(g_watchAddr) - dstBase;
+        if (ofs < 0x30 && srcBase != dstBase) {
+            void* next = reinterpret_cast<void*>(srcBase + ofs);
+            Log("watch: chase %p -> %p (pose +0x%lx)", g_watchAddr, next, ofs);
+            g_watchAddr = next;
+            nSeen = 0;
+            c->Dr0 = reinterpret_cast<DWORD>(next);
+            CloseHandle(CreateThread(nullptr, 0, ArmWatchThread, new ArmRequest{0, next}, 0, nullptr));
+        }
+    }
+    // Any new writer while chasing: log the code addresses on the stack (its callers).
+    if (chase && !known) {
+        char line[600];
+        int len = snprintf(line, sizeof(line), "watch: stack at %08lx:", c->Eip);
+        const DWORD* sp = reinterpret_cast<const DWORD*>(c->Esp);
+        for (int i = 0; i < 160 && len < 560; ++i)
+            if (sp[i] >= 0x401000 && sp[i] < 0x7d0000) len += snprintf(line + len, sizeof(line) - len, " [%d]%08lx", i, sp[i]);
+        Log("%s", line);
+    }
+    // The view SetPose setter (0x66a5xx, eax = dest pose + 0x24, edx = source pose + 0x24):
+    // chase into the pose it was given.
+    static int setPoseChases = 0;
+    if (chase && c->Eip >= 0x66a613 && c->Eip <= 0x66a61d && setPoseChases < 1) {
+        DWORD ofs = reinterpret_cast<DWORD>(g_watchAddr) - (c->Eax - 0x24);
+        if (ofs < 0x30) {
+            ++setPoseChases;
+            void* next = reinterpret_cast<void*>(c->Edx - 0x24 + ofs);
+            Log("watch: chase SetPose %p -> %p (pose +0x%lx)", g_watchAddr, next, ofs);
+            g_watchAddr = next;
+            nSeen = 0;
+            c->Dr0 = reinterpret_cast<DWORD>(next);
+            CloseHandle(CreateThread(nullptr, 0, ArmWatchThread, new ArmRequest{0, next}, 0, nullptr));
+        }
+    }
+    // The script pose builder (0x5fbcxx copies the position vector from [ebp] to pose +0x24):
+    // chase into that vector (the script's camera position).
+    static int builderChases = 0;
+    if (chase && c->Eip == 0x5fbcc0 && builderChases < 1) {
+        ++builderChases;
+        void* next = reinterpret_cast<void*>(c->Ebp);
+        g_scriptCamPos = static_cast<BYTE*>(next);
+        Log("watch: chase pose builder %p -> %p (position x)", g_watchAddr, next);
+        g_watchAddr = next;
+        nSeen = 0;
+        c->Dr0 = reinterpret_cast<DWORD>(next);
+        CloseHandle(CreateThread(nullptr, 0, ArmWatchThread, new ArmRequest{0, next}, 0, nullptr));
+    }
+    // The native at 0x5e7490 that produced the position: it looks up an object by id
+    // ([ebx+0x18]->vt[0x90](id >> 16)) and asks it (vt[0x10]) for the vector. Log both vtables.
+    static int producerLogs = 0;
+    if (chase && c->Eip == 0x5e7515 && producerLogs < 1) {
+        ++producerLogs;
+        BYTE* esi = reinterpret_cast<BYTE*>(c->Esi);
+        DWORD word = *reinterpret_cast<DWORD*>(esi + 0xc);
+        BYTE* mgr = *reinterpret_cast<BYTE**>(c->Ebx + 0x18);
+        DWORD* mgrVt = *reinterpret_cast<DWORD**>(mgr);
+        using Lookup = void*(__thiscall*)(void*, DWORD);
+        void* obj = reinterpret_cast<Lookup>(mgrVt[0x90 / 4])(mgr, (word >> 16) & 0xffff);
+        DWORD* objVt = obj ? *reinterpret_cast<DWORD**>(obj) : nullptr;
+        if (obj) {  // native library: function table at +0x10, entry -> function pointer
+            DWORD** table = *reinterpret_cast<DWORD***>(static_cast<BYTE*>(obj) + 0x10);
+            DWORD* entry = table ? table[word & 0xffff] : nullptr;
+            Log("watch: native function %08lx", entry ? entry[0] : 0);
+        }
+        Log("watch: position from object %p (id %lu, sub %lu) vtable %p fn %08lx; manager %p vtable %p lookup %08lx",
+            obj, (word >> 16) & 0xffff, word & 0xffff, objVt, objVt ? objVt[4] : 0, mgr, mgrVt, mgrVt[0x90 / 4]);
+    }
     c->Dr6 = 0;
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-struct ArmRequest {
-    DWORD threadId;
-    void* addr;
-};
-DWORD WINAPI ArmWatchThread(LPVOID p) {
-    auto* req = static_cast<ArmRequest*>(p);
-    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, req->threadId);
+bool ArmWatchOn(DWORD threadId, void* addr, bool writesOnly) {
+    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, threadId);
+    BOOL ok = FALSE;
     if (t && SuspendThread(t) != (DWORD)-1) {
         CONTEXT c = {};
         c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
         GetThreadContext(t, &c);
-        c.Dr0 = reinterpret_cast<DWORD>(req->addr);
-        c.Dr7 = (c.Dr7 & ~0x000F0003u) | 0x1u | (0x3u << 16) | (0x3u << 18);  // L0, read/write, 4 bytes
-        BOOL ok = SetThreadContext(t, &c);
+        c.Dr0 = reinterpret_cast<DWORD>(addr);
+        // L0, 4 bytes, read/write (11) or write only (01)
+        c.Dr7 = (c.Dr7 & ~0x000F0003u) | 0x1u | ((writesOnly ? 0x1u : 0x3u) << 16) | (0x3u << 18);
+        ok = SetThreadContext(t, &c);
         ResumeThread(t);
-        Log("watch: armed on %p (thread %lu) ok=%d", req->addr, req->threadId, ok);
     }
     if (t) CloseHandle(t);
+    return ok != FALSE;
+}
+
+DWORD WINAPI ArmWatchThread(LPVOID p) {
+    auto* req = static_cast<ArmRequest*>(p);
+    if (req->threadId) {
+        bool ok = ArmWatchOn(req->threadId, req->addr, false);
+        Log("watch: armed on %p (thread %lu) ok=%d", req->addr, req->threadId, ok);
+    } else {
+        // All threads of the game, writes only (finds whoever moves a value).
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        THREADENTRY32 te = {sizeof(te)};
+        int n = 0, armed = 0;
+        for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == GetCurrentThreadId()) continue;
+            ++n;
+            armed += ArmWatchOn(te.th32ThreadID, req->addr, true);
+        }
+        CloseHandle(snap);
+        Log("watch: armed (writes only) on %p in %d of %d threads", req->addr, armed, n);
+    }
     delete req;
     return 0;
 }
 
-void ArmFovWatch(BYTE* camera) {
+void ArmFovWatch(BYTE* camera, DWORD ofs, bool allThreadsWrites) {
     g_watchArmed = true;
-    g_watchAddr = camera + 0x58;
+    g_watchAddr = camera + ofs;
     AddVectoredExceptionHandler(1, WatchHandler);
-    CloseHandle(CreateThread(nullptr, 0, ArmWatchThread, new ArmRequest{GetCurrentThreadId(), g_watchAddr}, 0, nullptr));
+    CloseHandle(CreateThread(nullptr, 0, ArmWatchThread,
+                             new ArmRequest{allThreadsWrites ? 0 : GetCurrentThreadId(), g_watchAddr}, 0, nullptr));
 }
 
 void __fastcall hStageCamera(void* self, void* /*edx*/, BYTE* camera) {
-    if (g_watchFov && !g_watchArmed && camera && camera[0x54] && camera[0x57]) ArmFovWatch(camera);
+    if (g_watchFov && !g_watchArmed && camera && camera[0x54] && camera[0x57]) ArmFovWatch(camera, 0x58);
     if (camera && g_stageMinZ.count(camera)) {
         static std::set<BYTE*> described;
         if (described.insert(camera).second && described.size() < 30)
@@ -1692,10 +3151,31 @@ void __fastcall hStageCamera(void* self, void* /*edx*/, BYTE* camera) {
         if (g_wideFovs.count(*tanHalf)) *tanHalf *= g_wideScale;
         auto it = g_stageAspect.find(camera);
         if (it != g_stageAspect.end() && it->second == *reinterpret_cast<float*>(camera + 0xf8)) {
-            *reinterpret_cast<float*>(camera + 0xf8) /= g_wideScale;
+            *reinterpret_cast<float*>(camera + 0xf8) /= g_wideScale * WorldVStretch();
             g_stageAspect.erase(it);
         }
         if (Budget("hudstage", 5)) Log("Widescreen: stage %p is a HUD 3D stage (front depth slice); not widened", camera);
+        // The near world stage lands here too (its slice starts in front of 0.1); with the
+        // compact HUD it gets the taller view like the far one (culling and picking).
+        // FCFIX_WATCH_NEAR=<offset>: watch that field of the near world stage's camera.
+        static DWORD watchNear = [] {
+            char s[16];
+            return GetEnvironmentVariableA("FCFIX_WATCH_NEAR", s, sizeof(s)) ? strtoul(s, nullptr, 0) : 0;
+        }();
+        if (watchNear && !g_watchArmed && IsWorldStage(camera)) {
+            Log("watch: near world stage camera %p, field +0x%lx", camera, watchNear);
+            ArmFovWatch(camera, watchNear);
+        }
+        if (WorldVStretch() > 1 && IsWorldStage(camera)) {
+            float* aspect = reinterpret_cast<float*>(camera + 0xf8);
+            auto v = g_stageVAspect.find(camera);
+            if (v == g_stageVAspect.end() || v->second != *aspect) {
+                float original = *aspect;
+                *aspect = original * WorldVStretch();
+                g_stageVAspect[camera] = *aspect;
+                if (Budget("vaspect", 10)) Log("Compact HUD: near world stage %p aspect %.4f -> %.4f", camera, original, *aspect);
+            }
+        }
         g_curStageCamera = camera;
         oStageCamera(self, camera);
         g_curStageCamera = nullptr;
@@ -1709,7 +3189,7 @@ void __fastcall hStageCamera(void* self, void* /*edx*/, BYTE* camera) {
         auto it = g_stageAspect.find(camera);
         if (it == g_stageAspect.end() || it->second != *aspect) {
             float original = *aspect;
-            *aspect = original * g_wideScale;
+            *aspect = original * g_wideScale * WorldVStretch();
             g_stageAspect[camera] = *aspect;
             if (Budget("aspect", 10)) Log("Widescreen: stage %p aspect %.4f -> %.4f", camera, original, *aspect);
         }
@@ -1723,6 +3203,53 @@ void __fastcall hStageCamera(void* self, void* /*edx*/, BYTE* camera) {
     if (camera && g_wideScale != 1.0f && camera[0x54] && !camera[0x57] && Budget("vfov", 3))
         Log("Widescreen: camera %p uses a vertical FOV; left as is", camera);
     oStageCamera(self, camera);
+}
+
+// ---- Culling's vertical extent ----
+// The culling setup (FUN_00743220) refreshes the stage camera's +0xf0..+0xf8 (incl. the
+// vertical factor at +0xf8, back to 1.0) every frame and reads +0xf8 right after (0x7433b5:
+// tanY = +0xf8 * fov * H/W) - before the stage setup where fcfix scales it. So culling never
+// saw that scaling. For the compact HUD's taller view that cut off the top of the terrain;
+// patch the read to use the scaled value.
+constexpr DWORD kCullAspectRead = 0x7433b5;  // fld dword ptr [ebx+edi+0xf8]
+const BYTE kCullAspectBytes[] = {0xD9, 0x84, 0x3B, 0xF8, 0x00, 0x00, 0x00};
+float g_cullAspect;
+DWORD g_cullAspectReturn = kCullAspectRead + sizeof(kCullAspectBytes);
+
+void __cdecl CullAspectFor(BYTE* camera) {
+    float a = *reinterpret_cast<float*>(camera + 0xf8);
+    if (IsWidePerspective(camera) && !IsHudStage(camera)) a *= g_wideScale * WorldVStretch();
+    else if (IsWidePerspective(camera) && IsWorldStage(camera)) a *= WorldVStretch();
+    g_cullAspect = a;
+}
+
+__declspec(naked) void CullAspectStub() {
+    __asm {
+        pushad
+        lea eax, [ebx + edi]
+        push eax
+        call CullAspectFor
+        add esp, 4
+        popad
+        fld dword ptr [g_cullAspect]
+        jmp dword ptr [g_cullAspectReturn]
+    }
+}
+
+void PatchCullAspect() {
+    auto* at = reinterpret_cast<BYTE*>(kCullAspectRead);
+    if (memcmp(at, kCullAspectBytes, sizeof(kCullAspectBytes)) != 0) {
+        Log("Culling aspect patch skipped: unexpected code");
+        return;
+    }
+    DWORD old;
+    VirtualProtect(at, sizeof(kCullAspectBytes), PAGE_EXECUTE_READWRITE, &old);
+    at[0] = 0xE9;
+    *reinterpret_cast<DWORD*>(at + 1) = (DWORD)reinterpret_cast<void*>(CullAspectStub) - (DWORD)(at + 5);
+    at[5] = at[6] = 0x90;
+    VirtualProtect(at, sizeof(kCullAspectBytes), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, sizeof(kCullAspectBytes));
+    Log("Patched culling's vertical extent");
 }
 
 void HookGameCode() {
@@ -1763,6 +3290,7 @@ void HookGameCode() {
     VirtualProtect(fn, 8, old, &old);
     FlushInstructionCache(GetCurrentProcess(), fn, 8);
     Log("Hooked camera copy");
+    if (g_wideScale != 1.0f) PatchCullAspect();
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2165,6 +3693,9 @@ D3D11CreateDeviceAndSwapChain_t oD3D11CreateDeviceAndSwapChain;
 CreateDXGIFactory_t oCreateDXGIFactory, oCreateDXGIFactory1;
 CreateDXGIFactory2_t oCreateDXGIFactory2;
 CreateSwapChain_t oCreateSwapChain;
+using CreateSwapChainForHwnd_t = HRESULT(WINAPI*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                                  const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+CreateSwapChainForHwnd_t oCreateSwapChainForHwnd;
 Present_t oPresent;
 ResizeBuffers_t oResizeBuffers;
 GetProcAddress_t oDgGetProcAddress;
@@ -2193,7 +3724,66 @@ void LimitFrameQueue(IUnknown* device) {
     }
 }
 
+// "pshot" test step: save the frame dgVoodoo hands to Windows (its swap chain's back
+// buffer, before Present), to see how the picture sits in the output.
+
+void SavePresentedFrame(IDXGISwapChain* sc, DWORD tag) {
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex)))) {
+        Log("present shot: no buffer");
+        return;
+    }
+    D3D11_TEXTURE2D_DESC d;
+    tex->GetDesc(&d);
+    ID3D11Device* dev = nullptr;
+    tex->GetDevice(&dev);
+    ID3D11DeviceContext* ctx = nullptr;
+    dev->GetImmediateContext(&ctx);
+    D3D11_TEXTURE2D_DESC sd = d;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    sd.MiscFlags = 0;
+    ID3D11Texture2D* staging = nullptr;
+    D3D11_MAPPED_SUBRESOURCE m;
+    bool bgra = d.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (d.SampleDesc.Count == 1 && (bgra || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM) &&
+        SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &staging))) {
+        ctx->CopyResource(staging, tex);
+        if (SUCCEEDED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
+            DWORD rowBytes = (d.Width * 3 + 3) & ~3u;
+            std::vector<BYTE> px(rowBytes * d.Height);
+            for (UINT y = 0; y < d.Height; ++y) {
+                const BYTE* s = static_cast<const BYTE*>(m.pData) + y * m.RowPitch;
+                BYTE* o = &px[(d.Height - 1 - y) * rowBytes];
+                for (UINT x = 0; x < d.Width; ++x) {
+                    o[x * 3 + 0] = s[x * 4 + (bgra ? 0 : 2)];
+                    o[x * 3 + 1] = s[x * 4 + 1];
+                    o[x * 3 + 2] = s[x * 4 + (bgra ? 2 : 0)];
+                }
+            }
+            ctx->Unmap(staging, 0);
+            wchar_t path[MAX_PATH];
+            swprintf(path, MAX_PATH, L"%sfcfix_shot_present_%lu.bmp", g_dir, tag);
+            WriteBmp24(path, d.Width, d.Height, px);
+            RECT c = {};
+            GetClientRect(g_gameWnd, &c);
+            Log("present shot %lu: %ux%u buffer, window client %ldx%ld", tag, d.Width, d.Height, c.right, c.bottom);
+        }
+    } else {
+        Log("present shot: unsupported buffer (format %d, %u samples)", d.Format, d.SampleDesc.Count);
+    }
+    if (staging) staging->Release();
+    ctx->Release();
+    dev->Release();
+    tex->Release();
+}
+
 HRESULT WINAPI hPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    if (g_presentShot && !(flags & DXGI_PRESENT_TEST)) {
+        DXGI_SWAP_CHAIN_DESC d;
+        if (SUCCEEDED(sc->GetDesc(&d)) && d.BufferDesc.Width > 1) SavePresentedFrame(sc, (DWORD)InterlockedExchange(&g_presentShot, 0));
+    }
     if (g_flipModel && !(flags & DXGI_PRESENT_TEST)) {
         if (g_vsync) {
             sync = 1;
@@ -2222,9 +3812,26 @@ bool FlipModelFormat(DXGI_FORMAT f) {
            f == DXGI_FORMAT_R10G10B10A2_UNORM;
 }
 
+using SetFullscreenState_t = HRESULT(WINAPI*)(IDXGISwapChain*, BOOL, IDXGIOutput*);
+using ResizeTarget_t = HRESULT(WINAPI*)(IDXGISwapChain*, const DXGI_MODE_DESC*);
+SetFullscreenState_t oSetFullscreenState;
+ResizeTarget_t oResizeTarget;
+HRESULT WINAPI hSetFullscreenState(IDXGISwapChain* sc, BOOL fs, IDXGIOutput* o) {
+    HRESULT hr = oSetFullscreenState(sc, fs, o);
+    if (Budget("setfs", 20)) Log("SwapChain::SetFullscreenState(%d) -> 0x%08lx", fs, hr);
+    return hr;
+}
+HRESULT WINAPI hResizeTarget(IDXGISwapChain* sc, const DXGI_MODE_DESC* m) {
+    HRESULT hr = oResizeTarget(sc, m);
+    if (Budget("resizetarget", 20)) Log("SwapChain::ResizeTarget(%ux%u) -> 0x%08lx", m ? m->Width : 0, m ? m->Height : 0, hr);
+    return hr;
+}
+
 void HookSwapChain(IDXGISwapChain* sc) {
     HookVtable(sc, 8, hPresent, oPresent);
+    HookVtable(sc, 10, hSetFullscreenState, oSetFullscreenState);
     HookVtable(sc, 13, hResizeBuffers, oResizeBuffers);
+    HookVtable(sc, 14, hResizeTarget, oResizeTarget);
 }
 
 HRESULT WINAPI hCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out) {
@@ -2248,7 +3855,36 @@ HRESULT WINAPI hCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_
             }
             if (tearing) d.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
         }
-        HRESULT hr = oCreateSwapChain(f, dev, &d, out);
+        // A flip-model swap chain made through this old call doesn't stretch its buffers to
+        // the window (dgVoodoo's 1280x960 picture sat in a corner of a full-screen window),
+        // so create it through CreateSwapChainForHwnd with stretch scaling when we can.
+        HRESULT hr = E_FAIL;
+        IDXGIFactory2* f2 = nullptr;
+        if (oCreateSwapChainForHwnd && SUCCEEDED(f->QueryInterface(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&f2)))) {
+            DXGI_SWAP_CHAIN_DESC1 d1 = {};
+            d1.Width = d.BufferDesc.Width;
+            d1.Height = d.BufferDesc.Height;
+            d1.Format = d.BufferDesc.Format;
+            d1.SampleDesc = d.SampleDesc;
+            d1.BufferUsage = d.BufferUsage;
+            d1.BufferCount = d.BufferCount;
+            d1.Scaling = DXGI_SCALING_STRETCH;
+            d1.SwapEffect = d.SwapEffect;
+            d1.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+            d1.Flags = d.Flags;
+            DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs = {};
+            fs.RefreshRate = d.BufferDesc.RefreshRate;
+            fs.ScanlineOrdering = d.BufferDesc.ScanlineOrdering;
+            fs.Scaling = d.BufferDesc.Scaling;
+            fs.Windowed = TRUE;
+            IDXGISwapChain1* sc1 = nullptr;
+            hr = oCreateSwapChainForHwnd(f2, dev, d.OutputWindow, &d1, &fs, nullptr, &sc1);
+            f2->Release();
+            if (SUCCEEDED(hr) && out) *out = sc1;
+            else if (sc1) sc1->Release();
+            if (FAILED(hr)) Log("Performance: stretched flip-model swap chain refused (0x%08lx), trying without", hr);
+        }
+        if (FAILED(hr)) hr = oCreateSwapChain(f, dev, &d, out);
         if (SUCCEEDED(hr) && out && *out) {
             g_flipModel = true;
             g_tearing = tearing;
@@ -2261,13 +3897,12 @@ HRESULT WINAPI hCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_
     } else if (g_lowLatency) {
         Log("Performance: swap chain left as is (not windowed, multisampled or unsupported format)");
     }
-    return oCreateSwapChain(f, dev, desc, out);
+    HRESULT hr = oCreateSwapChain(f, dev, desc, out);
+    if (SUCCEEDED(hr) && out && *out) HookSwapChain(*out);  // diagnostics and present shots
+    return hr;
 }
 
 // IDXGIFactory2::CreateSwapChainForHwnd (newer dgVoodoo builds use this).
-using CreateSwapChainForHwnd_t = HRESULT(WINAPI*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
-                                                  const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
-CreateSwapChainForHwnd_t oCreateSwapChainForHwnd;
 
 HRESULT WINAPI hCreateSwapChainForHwnd(IDXGIFactory2* f, IUnknown* dev, HWND wnd, const DXGI_SWAP_CHAIN_DESC1* desc,
                                        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* out, IDXGISwapChain1** sc) {
@@ -2421,7 +4056,10 @@ FARPROC WINAPI hGetProcAddress(HMODULE mod, LPCSTR name) {
     return p;
 }
 
+HMODULE g_selfBase = nullptr;  // fcfix.dll (crash log: which stack words are our code)
+
 void Init(HMODULE self) {
+    g_selfBase = self;
     InitializeCriticalSection(&g_logLock);
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(self, path, MAX_PATH);
@@ -2443,16 +4081,29 @@ void Init(HMODULE self) {
         char env[32];
         if (GetEnvironmentVariableA("FCFIX_ASPECT", env, sizeof(env))) strcpy(aspect, env);
         char hud[32] = "";
-        // Default: stretched. With a centred HUD the game's single cursor position can't match
-        // both the squeezed HUD and the full-width 3D view, so world clicks drift off at the sides.
-        GetPrivateProfileStringA("Widescreen", "Hud", "stretch", hud, sizeof(hud), Narrow(ini).c_str());
-        g_wideHud = _stricmp(hud, "center") == 0;
+        // compact (default): menus centred 4:3, mission HUD in true-shape blocks in the bottom
+        // corners (needs the free cursor). center: the whole 2D layer as a centred 4:3 (world
+        // clicks drift at the sides: the game has one cursor for HUD and 3D). The old
+        // "stretch" (HUD stretched across the screen) is gone; it reads as compact.
+        GetPrivateProfileStringA("Widescreen", "Hud", "compact", hud, sizeof(hud), Narrow(ini).c_str());
+        if (GetEnvironmentVariableA("FCFIX_HUD", env, sizeof(env))) strcpy(hud, env);
+        g_hudMode = _stricmp(hud, "center") == 0 ? kHudCenter : kHudCompact;
+        g_wideHud = true;  // both start in the (centred) menu layout
+        char scale[16] = "";
+        GetPrivateProfileStringA("Widescreen", "HudScale", "0.75", scale, sizeof(scale), Narrow(ini).c_str());
+        if (GetEnvironmentVariableA("FCFIX_HUD_SCALE", env, sizeof(env))) strcpy(scale, env);
+        g_hudScale = std::max(0.3f, std::min(1.0f, (float)atof(scale)));
+        if (GetEnvironmentVariableA("FCFIX_WORLD_STRETCH", env, sizeof(env))) g_worldStretch = env[0] == '1';
+        if (GetEnvironmentVariableA("FCFIX_TEST_PASSES", env, sizeof(env))) g_testPasses = atoi(env);
+        if (GetEnvironmentVariableA("FCFIX_WIDEN_NEAR", env, sizeof(env))) g_widenNear = env[0] == '1';
+        if (GetEnvironmentVariableA("FCFIX_FINE_TICKS", env, sizeof(env))) g_fineTicks = env[0] == '1';
         float a = 0, w = 0, h = 0;
         if (sscanf(aspect, "%f:%f", &w, &h) == 2 && h > 0) a = w / h;
         else a = (float)atof(aspect);
         if (_stricmp(aspect, "auto") == 0) a = (float)GetSystemMetrics(SM_CXSCREEN) / (float)GetSystemMetrics(SM_CYSCREEN);
         if (a > 1.34f) g_wideScale = (4.0f / 3.0f) / a;
-        Log("Widescreen: aspect '%s' -> scale %.4f, HUD %s", aspect, g_wideScale, g_wideHud ? "centered 4:3" : "stretched");
+        Log("Widescreen: aspect '%s' -> scale %.4f, HUD %s (scale %.2f)", aspect, g_wideScale,
+            g_hudMode == kHudCompact ? "compact" : "centered 4:3", g_hudScale);
     }
 
     // Display: the launcher says whether dgVoodoo runs windowed under our management
@@ -2466,8 +4117,37 @@ void Init(HMODULE self) {
         char pause[16] = "";
         GetPrivateProfileStringA("Display", "PauseInBackground", "true", pause, sizeof(pause), Narrow(ini).c_str());
         g_pauseInBackground = _stricmp(pause, "false") != 0 && strcmp(pause, "0") != 0;
-        Log("Display: manage window %d, start %s, pause in background %d", g_manageWindow,
-            g_fullscreen ? "full screen" : "windowed", g_pauseInBackground);
+        // FreeCursor needs our managed window (it reads the cursor over the client area).
+        // Headless runs only use it when FCFIX_FREE_CURSOR=1 (with "cursor=" input steps).
+        char fc[16] = "";
+        GetPrivateProfileStringA("Display", "FreeCursor", "true", fc, sizeof(fc), Narrow(ini).c_str());
+        g_freeCursor = g_manageWindow && _stricmp(fc, "false") != 0 && strcmp(fc, "0") != 0;
+        if (GetEnvironmentVariableA("FCFIX_HEADLESS", v, sizeof(v)) && v[0] == '1') g_freeCursor = false;
+        if (GetEnvironmentVariableA("FCFIX_FREE_CURSOR", v, sizeof(v))) g_freeCursor = v[0] == '1';
+        char rc[16] = "";
+        GetPrivateProfileStringA("Display", "ResponsiveCamera", "true", rc, sizeof(rc), Narrow(ini).c_str());
+        g_responsiveCamera = _stricmp(rc, "false") != 0 && strcmp(rc, "0") != 0;
+        if (GetEnvironmentVariableA("FCFIX_RESPONSIVE_CAMERA", v, sizeof(v))) g_responsiveCamera = v[0] == '1';
+        char ms[16] = "";
+        GetPrivateProfileStringA("Display", "MenuSpeed", "2", ms, sizeof(ms), Narrow(ini).c_str());
+        // Headless tests click menus at fixed times: normal speed unless asked.
+        if (GetEnvironmentVariableA("FCFIX_HEADLESS", v, sizeof(v)) && v[0] == '1') strcpy(ms, "1");
+        if (GetEnvironmentVariableA("FCFIX_MENU_SPEED", v, sizeof(v))) strcpy(ms, v);
+        g_menuSpeed = std::max(1.0, std::min(4.0, atof(ms)));
+        Log("Display: menu speed %.2fx", g_menuSpeed);
+        char rt[16] = "";
+        GetPrivateProfileStringA("Display", "RevealTerrain", "0.5", rt, sizeof(rt), Narrow(ini).c_str());
+        if (GetEnvironmentVariableA("FCFIX_REVEAL_TERRAIN", v, sizeof(v))) strcpy(rt, v);
+        g_revealTerrain = _stricmp(rt, "false") == 0 ? 0.0f : _stricmp(rt, "true") == 0 ? 0.5f : (float)std::max(0.0, std::min(1.0, atof(rt)));
+        Log("Display: unexplored terrain brightness %.2f (0 = black, the original)", g_revealTerrain);
+        Log("Display: manage window %d, start %s, pause in background %d, free cursor %d, responsive camera %d", g_manageWindow,
+            g_fullscreen ? "full screen" : "windowed", g_pauseInBackground, g_freeCursor, g_responsiveCamera);
+        // The compact HUD needs the free cursor to map clicks back onto the moved HUD blocks.
+        if (g_hudMode == kHudCompact && !g_freeCursor && !(g_headless || GetEnvironmentVariableA("FCFIX_HEADLESS", v, sizeof(v)))) {
+            g_hudMode = kHudCenter;
+            Log("Widescreen: compact HUD needs the free cursor; using a centred HUD");
+        }
+        BuildHudLayout();
     }
 
     // Performance: game core mask from the launcher; LowLatency / VSync from [Performance].
@@ -2514,6 +4194,38 @@ void Init(HMODULE self) {
     g_audioLog = GetEnvironmentVariableA("FCFIX_AUDIO_LOG", flag, sizeof(flag)) && flag[0] == '1';
     if (g_headless) Log("Headless mode");
 
+    // Log crashes to fcfix_crash.log with plain WriteFile: no locks and little stack (it must
+    // work during a stack overflow, or with the log's lock held by the crashing thread).
+    static wchar_t crashPath[MAX_PATH];
+    swprintf(crashPath, MAX_PATH, L"%sfcfix_crash.log", g_dir);
+    DeleteFileW(crashPath);
+    AddVectoredExceptionHandler(0, [](EXCEPTION_POINTERS* ep) -> LONG {
+        DWORD code = ep->ExceptionRecord->ExceptionCode;
+        if (code < 0xC0000000 || code == 0xE06D7363 /* C++ throw */) return EXCEPTION_CONTINUE_SEARCH;
+        static LONG logged = 0;
+        if (InterlockedIncrement(&logged) > 6) return EXCEPTION_CONTINUE_SEARCH;
+        char line[200];
+        DWORD esp = ep->ContextRecord->Esp;
+        int len = wsprintfA(line, "EXCEPTION %08lx at %08lx thread %lu esp %08lx access %08lx; stack:",
+                            code, (DWORD)ep->ExceptionRecord->ExceptionAddress, GetCurrentThreadId(), esp,
+                            ep->ExceptionRecord->NumberParameters > 1 ? (DWORD)ep->ExceptionRecord->ExceptionInformation[1] : 0);
+        // A few return-address-looking words from the stack (code of focom.exe or fcfix.dll).
+        for (int i = 0, found = 0; i < 400 && found < 8 && len < 180; ++i) {
+            DWORD* p = reinterpret_cast<DWORD*>(esp) + i;
+            if (IsBadReadPtr(p, 4)) break;
+            DWORD v = *p;
+            if ((v >= 0x401000 && v < 0x7c3000) || (v >= (DWORD)g_selfBase && v < (DWORD)g_selfBase + 0x100000))
+                len += wsprintfA(line + len, " %08lx", v), ++found;
+        }
+        line[len++] = '\r', line[len++] = '\n';
+        HANDLE f = CreateFileW(crashPath, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD w;
+            WriteFile(f, line, len, &w, nullptr);
+            CloseHandle(f);
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    });
     InitializeCriticalSection(&g_inputLock);
     static char script[4096];
     if (GetEnvironmentVariableA("FCFIX_INPUT", script, sizeof(script))) {
@@ -2541,6 +4253,8 @@ void Init(HMODULE self) {
     HookDisplay();
     HookPerformance();
     HookGameCode();
+    if (g_freeCursor) HookMouseUpdate();
+    if (g_responsiveCamera) HookSetPose();
     CloseHandle(CreateThread(nullptr, 0, MonitorThread, nullptr, 0, nullptr));
 }
 

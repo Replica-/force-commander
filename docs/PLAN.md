@@ -50,16 +50,15 @@ the launcher and fixes work.
 1. Launcher: portable paths, no-CD, affinity, renderer selection, ini file. **Done.**
    Still to add: a script to fetch the current dgVoodoo2 and ReShade into `renderers\`.
 2. fcfix.dll: **loader, diagnostics, headless test mode, window management (borderless /
-   windowed, Alt+Enter) and pause-in-background done.** Still to do: a free OS mouse cursor
-   in windowed mode (the game captures the mouse through exclusive DirectInput).
+   windowed, Alt+Enter), pause-in-background and a free OS mouse cursor done.**
 3. Audio: the menu music repeats endlessly (user report). **Root cause found and fixed**:
    iMUSE streams into a 0.46 s looping DirectSound buffer whose feeder thread starved on
    the single core; fcfix raises it to high priority, pauses it with the game, and logs
    any remaining stalls. Needs confirming by ear.
 4. Settings window. **Done** (renderer, dgVoodoo graphics, CPU core, CD check, game folder).
-5. Widescreen. **Done (hor+, centred or stretched HUD).** Possible later: render the 3D
-   world at the full wide resolution instead of stretching 640x480 (needs the game to
-   accept a wider back buffer), and anchor HUD panels to the screen edges.
+5. Widescreen. **Done (hor+, compact HUD in the corners, full-height battlefield, centred
+   4:3 menus).** Possible later: render the 3D world at the full wide resolution instead of
+   stretching 640x480; give in-mission 2D pop-ups their true shape.
 
 ## Build
 

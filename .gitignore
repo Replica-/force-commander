@@ -10,6 +10,7 @@
 
 # Never commit game data or third-party binaries
 /game/
+/game2/
 *.rpk
 *.imu
 *.sav

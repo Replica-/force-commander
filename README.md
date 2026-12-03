@@ -30,16 +30,62 @@ Everything it does is written to `fclauncher.log`.
 
 Set **Widescreen** in the launcher window (or `[Widescreen] Aspect=` in `fclauncher.ini`)
 to `auto`, `16:9`, `16:10` or `21:9`. This is a true "hor+" widescreen: you see more of the
-battlefield at the sides, with correct proportions, mouse picking and culling. The HUD and
-menus are stretched across the screen (`Hud=stretch`, the default), which keeps mouse clicks
-exact everywhere. `Hud=center` shows them as a centred 4:3 panel instead, but the game has a
-single cursor position for HUD and world, so clicks on the world drift towards the sides and
-the cursor can't reach the outer strips.
+battlefield at the sides, with correct proportions, mouse picking and culling. Menus and the
+mission HUD keep their true shape (see "Compact HUD" below).
 
 It needs `fcfix.dll` next to the launcher and a dgVoodoo renderer. The game still renders
 its own resolution (640x480 menus); dgVoodoo stretches the frame to the screen, and
 `fcfix.dll` widens the engine's camera to match. The launcher sets dgVoodoo's scaling to
 `stretched` automatically while widescreen is on.
+
+### Compact HUD (widescreen)
+
+`[Widescreen] Hud=compact` (the default; needs the free cursor):
+
+- **Menus** are drawn at their true 4:3 shape in the middle of the screen.
+- **Missions**: the battlefield fills the whole screen, and the HUD is cut into two blocks
+  drawn at their true shape in the bottom corners: radar and unit info on the left, command
+  bar and unit list on the right (with the MAP/SCORE tabs and tooltips). `HudScale`
+  (0.3-1, default 0.75) sets their size.
+- Clicks work everywhere: on a HUD block the cursor is mapped back to where that part of
+  the HUD was originally, and on the battlefield to the game's own view (fcfix stretches
+  the area above the original HUD band to the full height and enlarges the camera's
+  vertical view to match, so nothing looks squashed).
+
+- **Mission pop-ups** (objectives, pause frame, slide-in panels) are drawn like the menus: as
+  a centred 4:3 picture at their true shape over the battlefield, with clicks mapped to it.
+
+`Hud=center` draws all 2D as a centred 4:3 panel instead (battlefield clicks drift at the
+sides); it is also used when the free cursor is off. (The old stretched HUD is gone.)
+
+### Smooth camera
+
+The original game moves its camera only when Windows' coarse millisecond clock ticks over
+(every ~15.6 ms), so the camera moved in 64 steps a second however fast the game drew. On a
+high-refresh monitor that looks like stutter. `fcfix.dll` gives the game a precise clock, so
+the camera moves on every frame, at exactly the original speed.
+
+**Responsive camera** (`[Display] ResponsiveCamera=true`): the mission camera is run by the
+game's scripts in its ~8 Hz simulation tick, and the original draws it sliding between the
+two *previous* positions it worked out, so it lags about two ticks (~250 ms) behind. `fcfix`
+draws it sliding toward the newest one instead: same path and speed, one tick (~125 ms) sooner.
+Measured holding W: moving after 0.1 s instead of 0.2 s, settled 0.2 s after release instead
+of 0.35 s. The rest of the speed-up and the small bounce when you stop are the game's own
+camera script.
+
+### Faster menus
+
+`[Display] MenuSpeed=2` (launcher: "Menu animations"): outside missions the game's clocks and
+its timer run this many times faster for the game's own code, so menu panels slide and open
+faster (1 = original, up to 4). Music, sound effects, movies and missions keep their normal
+speed. Headless tests use 1 unless `FCFIX_MENU_SPEED` is set.
+
+### Unexplored terrain
+
+The original draws land nobody has explored yet as solid black. `[Display] RevealTerrain=0.5`
+(launcher: "Unexplored terrain") draws it lit by the scene's ambient light only, so the land
+shows but is clearly darker than what your units have seen. Enemy units and the radar's fog
+of war are unchanged. 0 = black (original); higher values = brighter.
 
 ### Window, full screen and pausing
 
@@ -54,8 +100,11 @@ With `fcfix.dll` and a dgVoodoo renderer, the game runs in a window that `fcfix`
   carries on exactly where it was when you come back.
 - The game no longer stalls and hogs the CPU when it thinks it lost full-screen mode.
 
-While the game window is active it captures the mouse (as the original did); use
-Alt+Tab or the Windows key to get out.
+- **Free mouse cursor** (`[Display] FreeCursor=true`): the game's cursor follows the
+  Windows cursor, so in a window you can just move the mouse out of the game (it stops
+  edge-scrolling while the cursor is outside). In full screen the cursor stays on the game's
+  monitor. With `FreeCursor=false` the game captures the mouse as the original did; use
+  Alt+Tab or the Windows key to get out.
 
 ### Performance and input lag
 
