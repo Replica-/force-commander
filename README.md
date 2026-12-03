@@ -3,6 +3,26 @@
 A portable launcher for **Star Wars: Force Commander** (v1.1). You need your own copy of
 the game; nothing from it is included here.
 
+## Features
+
+- **Runs from any folder**: fixes the hard-coded `C:\GAMES` paths and the CD check every launch.
+- **Settings window**: pick the renderer and graphics options, then Play (or `--play` for shortcuts).
+- **True widescreen** (16:9, 16:10, 21:9, auto): "hor+" view that shows more of the battlefield,
+  with correct proportions, mouse picking and culling.
+- **Compact HUD**: menus at their true 4:3 shape; in missions the HUD sits in the bottom
+  corners and the battlefield fills the screen. Mission pop-ups stay 4:3 and clickable.
+- **Smooth camera**: the camera moves every frame instead of 64 steps a second.
+- **Responsive camera**: the mission camera reacts about 125 ms sooner.
+- **Faster menu animations** (1-4x) without speeding up the game itself.
+- **Unexplored terrain** shown dimmed instead of solid black (brightness adjustable).
+- **Window handling**: Alt+Enter between borderless full screen and a resizable window;
+  pauses completely in the background; no more CPU spin when "losing" full screen.
+- **Free mouse cursor**: move the mouse out of the game window freely.
+- **Music fix**: the menu music no longer repeats a fragment endlessly.
+- **Performance options**: game threads on one core, low-latency mode, vsync on/off.
+- **Texture replacement**: dump the game's textures, then load edited or AI-upscaled ones.
+- **Headless test tools**: run and screenshot the game on a hidden desktop.
+
 ## Use
 
 1. Build (below) or grab `FCLauncher.exe`.
